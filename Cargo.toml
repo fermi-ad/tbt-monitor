@@ -23,6 +23,12 @@ schemars = "0.8"
 rustfft = "6.4"
 half = "2.7"
 rayon = "1.11"
+sha2 = "0.10"
+tar = "0.4"
+zstd = "0.13"
+rusqlite = { version = "0.32", features = ["bundled"] }
+fs2 = "0.4"
+time = { version = "0.3", features = ["formatting"] }
 
 [profile.release]
 lto = true
