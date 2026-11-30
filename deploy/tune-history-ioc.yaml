@@ -1,0 +1,9 @@
+# Add this service to the Delivery Ring IOC's existing rpc_services list.
+rpc_services:
+  - endpoint: 127.0.0.1:50073
+    service: tune.history.v1.Query
+    suffix: _RPC
+    optional: true
+    discovery_timeout_ms: 1000
+    timeout_ms: 3000
+    retry_interval_ms: 5000

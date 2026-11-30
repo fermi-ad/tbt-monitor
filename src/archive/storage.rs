@@ -473,6 +473,42 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Only events with a durable offload receipt can be read from Spark.
+    pub fn list_verified(
+        &self,
+        from: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<ArchiveRecord>> {
+        ensure!(limit <= 51, "verified archive page exceeds its limit");
+        let low = sql_ms(from)?;
+        let high = sql_ms(through)?;
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {SELECT_RECORD} FROM archives
+             WHERE target_ms BETWEEN ?1 AND ?2 AND transfer_state='verified'
+               AND receipt_json IS NOT NULL AND remote_path IS NOT NULL
+             ORDER BY target_ms DESC LIMIT ?3"
+        ))?;
+        Ok(statement
+            .query_map(params![low, high, limit as i64], read_record)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn verified_archive(&self, event_id: &str) -> Result<Option<(ArchiveRecord, String)>> {
+        Ok(self
+            .connection
+            .query_row(
+                &format!(
+                    "SELECT {SELECT_RECORD},receipt_json FROM archives WHERE event_id=?1
+                     AND transfer_state='verified' AND receipt_json IS NOT NULL
+                     AND remote_path IS NOT NULL"
+                ),
+                [event_id],
+                |row| Ok((read_record(row)?, row.get(8)?)),
+            )
+            .optional()?)
+    }
+
     fn record_at(&self, target_ms: u64) -> Result<Option<ArchiveRecord>> {
         Ok(self
             .connection

@@ -1189,10 +1189,19 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         None
     };
     let result_path = options.state_dir.join("latest-result.json");
-    let mut latest_result: Option<TuneResult> = if result_path.exists() {
-        Some(read_json(&result_path)?)
+    let mut latest_result: Option<Arc<TuneResult>> = if result_path.exists() {
+        Some(Arc::new(read_json(&result_path)?))
     } else {
         None
+    };
+    // The writer snapshots the original retained JSON before the next live
+    // completion can replace it. History failures never stop live processing.
+    let history = match super::history::Writer::start(&options.state_dir) {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            eprintln!("TUNE history unavailable: {error:#}");
+            None
+        }
     };
     let mut generation = latest_result.as_ref().map_or(0, |r| r.generation);
     let generation_path = options.state_dir.join("generation.json");
@@ -1206,7 +1215,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         if generation > 0 {
             allocate_generation(&generation_path, &mut generation)?;
         }
-        latest_result = Some(error_result(
+        latest_result = Some(Arc::new(error_result(
             &settings.accepted,
             generation,
             latest_input.as_deref(),
@@ -1215,7 +1224,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
             } else {
                 "awaiting first coherent source capture"
             },
-        ));
+        )));
     }
     let mut pending = latest_input
         .as_ref()
@@ -1279,12 +1288,12 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         if let Some(error) = source_error.filter(|e| Some(e) != last_error.as_ref()) {
             eprintln!("{error}");
             allocate_generation(&generation_path, &mut generation)?;
-            latest_result = Some(error_result(
+            latest_result = Some(Arc::new(error_result(
                 &settings.accepted,
                 generation,
                 latest_input.as_deref(),
                 &error,
-            ));
+            )));
             last_error = Some(error);
             result_dirty = true;
             result_payload_dirty = true;
@@ -1305,17 +1314,23 @@ pub fn serve(options: ServeOptions) -> Result<()> {
                 };
                 match persisted {
                     Ok(()) => {
-                        latest_result = Some(complete.result);
+                        let result = Arc::new(complete.result);
+                        if let Some(history) = &history {
+                            if let Err(error) = history.enqueue_shared(Arc::clone(&result)) {
+                                eprintln!("{error:#}");
+                            }
+                        }
+                        latest_result = Some(result);
                         last_error = None;
                     }
                     Err(error) => {
                         let message = format!("completed result persistence failed: {error:#}");
-                        latest_result = Some(error_result(
+                        latest_result = Some(Arc::new(error_result(
                             &settings.accepted,
                             complete.result.generation,
                             Some(&complete.input),
                             &message,
-                        ));
+                        )));
                         last_error = Some(message);
                     }
                 }
@@ -1965,5 +1980,41 @@ mod tests {
             .unwrap()
             .1;
         assert!(f64::from_le_bytes(value.try_into().unwrap()).is_nan());
+    }
+
+    #[test]
+    fn shared_completed_snapshot_keeps_schema_one_wire_bytes_and_acquisition_age() {
+        let accepted = AcceptedSpec {
+            revision: 7,
+            spec: MeasurementSpec::default(),
+        };
+        let mut result = error_result(&accepted, 42, None, "test");
+        result.source_time_ms = now_ms().saturating_sub(1_000);
+        // A fresh processing timestamp must not reset the acquisition clock.
+        result.processed_at_ms = now_ms();
+        result.result_kind = "reprocess".into();
+        let wire = serde_json::to_vec(&result).unwrap();
+        let shared = Arc::new(result);
+        let before = now_ms();
+        let values = result_values(&shared, &accepted, false, false, true).unwrap();
+        let after = now_ms();
+        assert_eq!(
+            values.iter().find(|(key, _)| *key == "RESULT_R").unwrap().1,
+            wire
+        );
+        let age = u64::from_le_bytes(
+            values
+                .iter()
+                .find(|(key, _)| *key == "SOURCE_AGE_MS_R")
+                .unwrap()
+                .1
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        assert!(age >= before.saturating_sub(shared.source_time_ms));
+        assert!(age <= after.saturating_sub(shared.source_time_ms));
+        assert_eq!(shared.generation, 42);
+        assert_eq!(shared.configuration_revision, 7);
     }
 }

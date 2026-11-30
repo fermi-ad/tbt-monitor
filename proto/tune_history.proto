@@ -1,0 +1,19 @@
+syntax = "proto3";
+package tune.history.v1;
+
+// redis-pvxs-ioc exposes only the methods on this reflected service.
+service Query {
+  rpc TuneCaptureList(QueryRequest) returns (QueryReply);
+  rpc TuneCaptureGet(QueryRequest) returns (QueryReply);
+  rpc TuneReplayRequest(QueryRequest) returns (QueryReply);
+  rpc TuneReplayGet(QueryRequest) returns (QueryReply);
+}
+
+message QueryRequest {
+  string request_json = 1;
+}
+
+message QueryReply {
+  string meta_json = 1;
+  string result_json = 2;
+}

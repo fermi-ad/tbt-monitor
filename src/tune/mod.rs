@@ -1,5 +1,9 @@
 pub mod analysis;
+pub mod history;
 mod redis_io;
+pub mod replay;
+#[cfg(feature = "tune-history-rpc")]
+pub mod rpc;
 pub mod runtime;
 pub mod spec;
 pub mod types;
