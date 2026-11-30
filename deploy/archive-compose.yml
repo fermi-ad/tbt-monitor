@@ -1,0 +1,72 @@
+name: deliveryring-archive
+
+x-service: &service
+  image: ${COLLECTOR_IMAGE:?set a digest-pinned collector image}
+  user: "${ARCHIVE_UID:-1000}:${ARCHIVE_GID:-1000}"
+  restart: unless-stopped
+  network_mode: host
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  pids_limit: 128
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  capture:
+    <<: *service
+    container_name: deliveryring-capture
+    mem_limit: 768m
+    volumes:
+      - ${ARCHIVE_ROOT:?set the durable collection root}/state:/state
+      - ${ARCHIVE_ROOT}/spool:/spool
+      - ${ARCHIVE_ROOT}/deploy/tune_sources.json:/config/sources.json:ro
+      - ${ARCHIVE_ROOT}/deploy/archive-policy.json:/config/policy.json:ro
+    command:
+      - serve
+      - --sources
+      - /config/sources.json
+      - --policy
+      - /config/policy.json
+      - --state-dir
+      - /state
+      - --spool-dir
+      - /spool
+    healthcheck:
+      test: [CMD, tbt-collector, healthcheck, --state-dir, /state]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  offload:
+    <<: *service
+    container_name: deliveryring-archive-offload
+    mem_limit: 256m
+    entrypoint: [python3, /app/archive_transfer.py]
+    volumes:
+      - ${ARCHIVE_ROOT}/state:/state
+      - ${ARCHIVE_ROOT}/spool:/spool
+      - ${ARCHIVE_ROOT}/ssh/id_ed25519:/ssh/id_ed25519:ro
+      - ${ARCHIVE_ROOT}/ssh/known_hosts:/ssh/known_hosts:ro
+    command:
+      - ship
+      - --state-dir
+      - /state
+      - --spool-dir
+      - /spool
+      - --host
+      - ${ARCHIVE_HOST:-derekste@spark.fnal.gov}
+      - --identity-file
+      - /ssh/id_ed25519
+      - --known-hosts
+      - /ssh/known_hosts
+    healthcheck:
+      test: [CMD, python3, /app/archive_transfer.py, ship-healthcheck, --state-dir, /state]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

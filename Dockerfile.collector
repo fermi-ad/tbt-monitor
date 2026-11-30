@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1.7
+ARG RUST_VERSION=1.88
+FROM --platform=$TARGETPLATFORM rust:${RUST_VERSION}-bookworm AS builder
+ARG VCS_REF=unknown
+ARG CARGO_BUILD_JOBS=4
+ENV TBT_GIT_REV=${VCS_REF}
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked --bin tbt-collector \
+    && cp /build/target/release/tbt-collector /tbt-collector
+
+FROM --platform=$TARGETPLATFORM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates openssh-client python3 zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home collector \
+    && mkdir /state /spool /config /ssh \
+    && chown collector:collector /state /spool
+COPY --from=builder /tbt-collector /usr/local/bin/tbt-collector
+COPY scripts/archive_transfer.py /app/archive_transfer.py
+USER 1000:1000
+ENV PYTHONUNBUFFERED=1
+VOLUME ["/state", "/spool"]
+ENTRYPOINT ["tbt-collector"]
+CMD ["serve", "--sources", "/config/sources.json", "--policy", "/config/policy.json", "--state-dir", "/state", "--spool-dir", "/spool"]

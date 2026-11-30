@@ -1,0 +1,21 @@
+{
+  "retention_enabled": false,
+  "gate": {
+    "window_turns": 512,
+    "required_turns": 487,
+    "max_turns": 50000,
+    "required_houses": 3
+  },
+  "source_tolerance_ms": 25,
+  "initial_settle_ms": 250,
+  "position_deadline_ms": 2000,
+  "mode_guard_ms": 1000,
+  "mode_max_gap_ms": 2500,
+  "turn_period_us": 1.69,
+  "max_samples_per_trace": 250000,
+  "max_memory_bytes": 536870912,
+  "local_reserve_bytes": 21474836480,
+  "local_reserve_fraction": 0.1,
+  "reader_threads": 4,
+  "poll_interval_ms": 250
+}
