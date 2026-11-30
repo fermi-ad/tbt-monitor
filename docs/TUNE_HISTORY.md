@@ -1,0 +1,59 @@
+# Delivery Ring TUNE history and replay
+
+The processor records completed schema-1 results in its persistent state
+volume. The newest 96 accepted beam captures share 192 MiB and the newest
+32 other completions share 64 MiB. A single record can use up to 30 MiB.
+Reanalysis updates a spill's entry in the saved list. An operator can keep
+an already-selected publication open after it expires from the list.
+
+The query sidecar reads the TUNE state volume and the archive catalog. Both
+mounts are read-only. Its archived input is one verified position bundle per
+job. The replay process runs in its own CPU and memory limits, and the live
+processor keeps publishing through query or replay outages.
+
+## PVA interface
+
+The Delivery Ring IOC reflects `tune.history.v1.Query` over
+`127.0.0.1:50073`. Calls take one string field, `request_json`, with
+`"version":1`. The response has `meta_json` and `result_json` string
+fields. The latter carries one original schema-1 result or an empty string.
+
+| PVA endpoint | Request fields |
+| --- | --- |
+| `DR:TUNE_CAPTURE_LIST_RPC` | `kind` (`saved` or `archive`), optional `limit` (1–50), `before` cursor or `before_ms` |
+| `DR:TUNE_CAPTURE_GET_RPC` | Saved capture `id` and `generation` |
+| `DR:TUNE_REPLAY_REQUEST_RPC` | `kind` (`archive` or `saved`), `id`, saved `generation`, optional private `spec` |
+| `DR:TUNE_REPLAY_GET_RPC` | `token` from the replay request |
+
+Lists include metadata rows and a next cursor with `source_time_ms` and
+`id`. A saved capture indexed at a different generation returns
+`expired`. Replays return `pending` while running and `ok` with the result
+when complete. Recalculation uses a copy of the specified settings. Replay
+exports carry the archive identity and provenance, and report per-turn beam
+fraction as unavailable.
+
+## Deployment
+
+Build the processor image with the history RPC feature. The existing
+processor service uses its normal `serve` command. Use
+`deploy/tune-history-compose.yml` for the separate read-only sidecar.
+Set its image to the exact tested digest and identify the state volume and
+archive catalog from the running services. The archive owner UID 1000 also
+owns the replay SSH credential. Mount the dedicated key and a verified
+`known_hosts` file in `/replay-ssh`.
+
+Install `scripts/archive_replay_read.py` on the archive host with the
+existing archive-transfer module. Authorize a separate pinned public key
+for that fixed command and archive root, with forwarding and PTY disabled.
+Preserve the collector's write-only offload identity.
+
+Append the service from `deploy/tune-history-ioc.yaml` to the existing IOC
+configuration. If the IOC uses access control, assign only this service to
+its query access group. In the PVA gateway grant RPC privilege to the four
+names in the table through a dedicated rule. Verify the new list and get
+from an observer client through the gateway before updating the client
+images.
+
+Record the prior processor digest and IOC and gateway configuration. To
+roll back, restore those configurations and the previous image, and stop
+the query sidecar. Keep its saved results with the persistent state volume.

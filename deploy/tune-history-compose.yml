@@ -1,0 +1,56 @@
+name: deliveryring-tune-history
+
+services:
+  history:
+    container_name: deliveryring-tune-history
+    image: ${TUNE_PROCESSOR_IMAGE:?pin the tested processor image by digest}
+    platform: linux/amd64
+    network_mode: host
+    user: "1000:1000"
+    command:
+      - history-serve
+      - --archive-state-dir
+      - /archive-state
+      - --archive-ssh-host
+      - ${TUNE_REPLAY_SSH_HOST:?set the archive reader user and host}
+      - --archive-identity-file
+      - /replay-ssh/id_ed25519
+      - --archive-known-hosts
+      - /replay-ssh/known_hosts
+    volumes:
+      - tune-state:/state:ro
+      - type: bind
+        source: ${TUNE_ARCHIVE_STATE_DIR:?set the existing catalog directory}
+        target: /archive-state
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TUNE_REPLAY_SSH_DIR:?set the dedicated replay credential directory}
+        target: /replay-ssh
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=1152m,mode=1777
+    environment:
+      RAYON_NUM_THREADS: "1"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1
+    mem_limit: 2g
+    pids_limit: 64
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  tune-state:
+    external: true
+    name: ${TUNE_STATE_VOLUME:?set the existing processor state volume name}

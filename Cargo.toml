@@ -10,6 +10,17 @@ default-run = "tbt-monitor-tui"
 [lib]
 name = "tbt_monitor"
 
+[features]
+tune-history-rpc = [
+    "dep:prost",
+    "dep:prost-build",
+    "dep:protoc-bin-vendored",
+    "dep:tokio",
+    "dep:tonic",
+    "dep:tonic-build",
+    "dep:tonic-reflection",
+]
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
@@ -29,6 +40,16 @@ zstd = "0.13"
 rusqlite = { version = "0.32", features = ["bundled"] }
 fs2 = "0.4"
 time = { version = "0.3", features = ["formatting"] }
+tempfile = "3"
+prost = { version = "0.13", optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
+tonic = { version = "0.12", optional = true }
+tonic-reflection = { version = "0.12", optional = true }
+
+[build-dependencies]
+prost-build = { version = "0.13", optional = true }
+protoc-bin-vendored = { version = "3", optional = true }
+tonic-build = { version = "0.12", optional = true }
 
 [profile.release]
 lto = true

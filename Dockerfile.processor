@@ -5,12 +5,15 @@ ARG VCS_REF=unknown
 ENV TBT_GIT_REV=${VCS_REF}
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY build.rs ./
+COPY proto ./proto
 COPY src ./src
-RUN cargo build --release --locked --bin tbt-processor
+RUN cargo build --release --locked --bin tbt-processor --features tune-history-rpc
 
 FROM --platform=$TARGETPLATFORM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home history \
     && useradd --uid 10001 --create-home processor \
     && mkdir /state && chown processor:processor /state
 COPY --from=builder /build/target/release/tbt-processor /usr/local/bin/tbt-processor

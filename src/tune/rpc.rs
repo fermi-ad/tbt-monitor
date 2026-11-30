@@ -1,0 +1,396 @@
+//! The read-only PVA bridge forwards these unary calls from the Delivery Ring IOC.
+//! JSON metadata stays separate from the original schema-1 result bytes.
+
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use tonic::{Request, Response, Status, transport::Server};
+
+use super::{
+    MeasurementSpec, TuneResult,
+    history::{self, Cursor, GetError},
+    replay::{ReplayOptions, ReplayQueue, ReplaySource, ReplayStatus},
+};
+
+mod protocol {
+    tonic::include_proto!("tune.history.v1");
+}
+use protocol::{
+    QueryReply, QueryRequest,
+    query_server::{Query, QueryServer},
+};
+
+const VERSION: u64 = 1;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_META_BYTES: usize = 256 * 1024;
+const PAGE_SIZE: usize = 50;
+const DESCRIPTOR: &[u8] = tonic::include_file_descriptor_set!("tune_history_descriptor");
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureKind {
+    Saved,
+    Archive,
+}
+
+#[derive(Deserialize)]
+struct ListRequest {
+    kind: CaptureKind,
+    limit: Option<usize>,
+    before: Option<Cursor>,
+    before_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct GetRequest {
+    id: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct ReplayRequest {
+    kind: CaptureKind,
+    id: String,
+    generation: Option<u64>,
+    spec: Option<MeasurementSpec>,
+}
+
+#[derive(Deserialize)]
+struct ReplayGetRequest {
+    token: String,
+}
+
+#[derive(Clone)]
+struct HistoryQuery {
+    state_dir: PathBuf,
+    replay: Option<Arc<ReplayQueue>>,
+    io_slots: Arc<Semaphore>,
+}
+
+type Reply = std::result::Result<Response<QueryReply>, Status>;
+
+fn request<T: DeserializeOwned>(request: Request<QueryRequest>) -> std::result::Result<T, Status> {
+    let payload = request.into_inner().request_json;
+    if payload.len() > MAX_REQUEST_BYTES {
+        return Err(Status::invalid_argument("TUNE request exceeds 64 KiB"));
+    }
+    let value: Value = serde_json::from_str(&payload)
+        .map_err(|error| Status::invalid_argument(format!("Invalid TUNE request: {error}")))?;
+    if value.get("version").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(Status::invalid_argument(
+            "Unsupported TUNE history request version",
+        ));
+    }
+    serde_json::from_value(value).map_err(|error| Status::invalid_argument(error.to_string()))
+}
+
+fn reply(mut metadata: Value, result_json: String) -> Reply {
+    metadata["version"] = json!(VERSION);
+    let meta_json = metadata.to_string();
+    if meta_json.len() > MAX_META_BYTES || result_json.len() > history::MAX_RESULT_BYTES {
+        return Err(Status::resource_exhausted(
+            "TUNE reply exceeds its size limit",
+        ));
+    }
+    Ok(Response::new(QueryReply {
+        meta_json,
+        result_json,
+    }))
+}
+
+fn status(state: &str, message: &str) -> Reply {
+    reply(json!({"status": state, "message": message}), String::new())
+}
+
+fn read_error(error: GetError) -> Reply {
+    if matches!(error, GetError::Expired) {
+        return status("expired", "Capture changed or expired");
+    }
+    eprintln!("TUNE capture read: {error:#}");
+    status("unavailable", "Saved capture could not be read")
+}
+
+fn replay_reply(outcome: ReplayStatus, include_result: bool) -> Reply {
+    match outcome {
+        ReplayStatus::Pending(token) => {
+            reply(json!({"status": "pending", "token": token}), String::new())
+        }
+        ReplayStatus::Ready { token, result_json } => {
+            if include_result {
+                reply(
+                    json!({"status": "ok", "token": token}),
+                    result_json.to_string(),
+                )
+            } else {
+                reply(json!({"status": "pending", "token": token}), String::new())
+            }
+        }
+        ReplayStatus::Busy => status("busy", "Another replay is running"),
+        ReplayStatus::Expired => status("expired", "Replay expired"),
+        ReplayStatus::Failed(message) => status("error", &message),
+    }
+}
+
+impl HistoryQuery {
+    async fn io(&self, operation: impl FnOnce() -> Reply + Send + 'static) -> Reply {
+        let Ok(slot) = self.io_slots.clone().try_acquire_owned() else {
+            return status("busy", "TUNE query service is busy");
+        };
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            operation()
+        })
+        .await
+        .map_err(|_| Status::internal("TUNE query worker failed"))?
+    }
+}
+
+#[tonic::async_trait]
+impl Query for HistoryQuery {
+    async fn tune_capture_list(&self, rpc: Request<QueryRequest>) -> Reply {
+        let query: ListRequest = request(rpc)?;
+        let limit = query.limit.unwrap_or(PAGE_SIZE);
+        if !(1..=PAGE_SIZE).contains(&limit) {
+            return Err(Status::invalid_argument("Page size must be 1 through 50"));
+        }
+        let state_dir = self.state_dir.clone();
+        let replay = self.replay.clone();
+        self.io(move || {
+            let page = match query.kind {
+                CaptureKind::Saved => history::list(
+                    &state_dir, query.before.as_ref(), limit, query.before_ms,
+                ).map(|page| json!({"status": "ok", "entries": page.captures, "next": page.next_cursor})),
+                CaptureKind::Archive => {
+                    let Some(replay) = replay else {
+                        return status("unavailable", "Spark archive is not configured");
+                    };
+                    let before = query.before.as_ref().map(|c| (c.source_time_ms, c.id.as_str()));
+                    replay.list_archives(limit, before, query.before_ms).map(|(entries, next)| {
+                        let next = next.map(|(source_time_ms, id)| Cursor { source_time_ms, id });
+                        json!({"status": "ok", "entries": entries, "next": next})
+                    })
+                }
+            };
+            match page {
+                Ok(metadata) => reply(metadata, String::new()),
+                Err(error) => {
+                    eprintln!("TUNE capture list: {error:#}");
+                    status("unavailable", "Capture list could not be loaded")
+                }
+            }
+        }).await
+    }
+
+    async fn tune_capture_get(&self, rpc: Request<QueryRequest>) -> Reply {
+        let query: GetRequest = request(rpc)?;
+        let state_dir = self.state_dir.clone();
+        let replay = self.replay.clone();
+        self.io(move || {
+            let saved = match history::get(&state_dir, &query.id, query.generation) {
+                Ok(saved) => saved,
+                Err(error) => return read_error(error),
+            };
+            let archive_id = replay.and_then(|replay| {
+                replay
+                    .archive_candidate(saved.metadata.source_time_ms)
+                    .ok()
+                    .flatten()
+            });
+            reply(
+                json!({"status": "ok", "archive_id": archive_id}),
+                saved.json,
+            )
+        })
+        .await
+    }
+
+    async fn tune_replay_request(&self, rpc: Request<QueryRequest>) -> Reply {
+        let query: ReplayRequest = request(rpc)?;
+        let Some(replay) = self.replay.clone() else {
+            return status("unavailable", "Spark archive is not configured");
+        };
+        let state_dir = self.state_dir.clone();
+        self.io(move || {
+            let outcome = match query.kind {
+                CaptureKind::Archive => {
+                    replay.request(ReplaySource::Archive(&query.id), query.spec)
+                }
+                CaptureKind::Saved => {
+                    let Some(generation) = query.generation else {
+                        return status("invalid", "Saved capture generation is required");
+                    };
+                    let saved = match history::get(&state_dir, &query.id, generation) {
+                        Ok(saved) => saved,
+                        Err(error) => return read_error(error),
+                    };
+                    let capture: TuneResult = serde_json::from_str(&saved.json)
+                        .map_err(|_| Status::internal("Saved capture could not be decoded"))?;
+                    replay.request(ReplaySource::Saved(&capture), query.spec)
+                }
+            };
+            match outcome {
+                Ok(outcome) => replay_reply(outcome, false),
+                Err(error) => status("invalid", &format!("{error:#}")),
+            }
+        })
+        .await
+    }
+
+    async fn tune_replay_get(&self, rpc: Request<QueryRequest>) -> Reply {
+        let query: ReplayGetRequest = request(rpc)?;
+        let Some(replay) = self.replay.clone() else {
+            return status("unavailable", "Spark archive is not configured");
+        };
+        self.io(move || match replay.get(&query.token) {
+            Ok(outcome) => replay_reply(outcome, true),
+            Err(error) => status("error", &format!("{error:#}")),
+        })
+        .await
+    }
+}
+
+/// Run the sidecar without access to the writes or acquisition path of the processor.
+pub fn serve(
+    address: SocketAddr,
+    state_dir: PathBuf,
+    replay_options: Option<ReplayOptions>,
+) -> Result<()> {
+    ensure!(
+        address.ip().is_loopback(),
+        "TUNE history must listen on loopback"
+    );
+    let replay = replay_options
+        .map(ReplayQueue::new)
+        .transpose()?
+        .map(Arc::new);
+    let service = HistoryQuery {
+        state_dir,
+        replay,
+        io_slots: Arc::new(Semaphore::new(8)),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let reflection = tonic_reflection::server::Builder::configure()
+                .register_encoded_file_descriptor_set(DESCRIPTOR)
+                .build_v1alpha()
+                .context("configure TUNE history reflection")?;
+            let queries = QueryServer::new(service)
+                .max_decoding_message_size(MAX_REQUEST_BYTES + 1024)
+                .max_encoding_message_size(history::MAX_RESULT_BYTES + MAX_META_BYTES + 1024);
+            eprintln!("TUNE history queries listening on {address}");
+            Server::builder()
+                .concurrency_limit_per_connection(8)
+                .timeout(Duration::from_secs(3))
+                .add_service(reflection)
+                .add_service(queries)
+                .serve(address)
+                .await
+                .context("serve TUNE history RPCs")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, thread, time::Instant};
+
+    use crate::tune::{PlaneResult, SourceProvenance};
+
+    use super::*;
+
+    fn rpc(value: Value) -> Request<QueryRequest> {
+        Request::new(QueryRequest {
+            request_json: value.to_string(),
+        })
+    }
+
+    #[test]
+    fn list_and_fetch_preserve_the_saved_result_bytes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let accepted = PlaneResult {
+            state: "valid".into(),
+            q: Some(0.65),
+            ..Default::default()
+        };
+        let capture = TuneResult {
+            schema_version: 1,
+            algorithm: "paper-best-n-v1".into(),
+            software_version: "test".into(),
+            generation: 37,
+            acquisition_id: "fixture-acquisition".into(),
+            source_time_ms: 10,
+            processed_at_ms: 20,
+            configuration_revision: 4,
+            result_kind: "live".into(),
+            synthetic: false,
+            processing_ms: 1,
+            superseded_acquisitions: 0,
+            effective_spec: MeasurementSpec::default(),
+            sources: vec![SourceProvenance {
+                id: "HP101".into(),
+                source_key: "{BPM}:HP101:POSITION_RAW_R".into(),
+                source_stream_id: "10-0".into(),
+                intensity_stream_id: Some("10-0".into()),
+                sample_count: 4096,
+                intensity_sample_count: Some(4096),
+            }],
+            planes: [("H".into(), accepted)].into(),
+            warnings: vec![],
+        };
+        let mut original = serde_json::to_string_pretty(&capture)?;
+        original.push('\n');
+        fs::write(directory.path().join("latest-result.json"), &original)?;
+        let _writer = history::Writer::start(directory.path())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while history::get(directory.path(), "fixture-acquisition", 37).is_err() {
+            ensure!(Instant::now() < deadline, "the test capture was not seeded");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let query = HistoryQuery {
+            state_dir: directory.path().to_owned(),
+            replay: None,
+            io_slots: Arc::new(Semaphore::new(1)),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(async {
+                let listing = query
+                    .tune_capture_list(rpc(json!({"version":1,"kind":"saved","limit":1})))
+                    .await?
+                    .into_inner();
+                assert!(listing.result_json.is_empty());
+                let meta: Value = serde_json::from_str(&listing.meta_json)?;
+                assert_eq!(meta["version"], 1);
+                assert_eq!(meta["entries"][0]["accepted_h"], true);
+                assert_eq!(meta["entries"][0]["configuration_revision"], 4);
+                let exact = query
+                    .tune_capture_get(rpc(
+                        json!({"version":1,"id":"fixture-acquisition","generation":37}),
+                    ))
+                    .await?
+                    .into_inner();
+                assert_eq!(original, exact.result_json);
+                let expired = query
+                    .tune_capture_get(rpc(
+                        json!({"version":1,"id":"fixture-acquisition","generation":36}),
+                    ))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&expired.meta_json)?["status"],
+                    "expired"
+                );
+                assert!(expired.result_json.is_empty());
+                let error = query
+                    .tune_capture_list(rpc(json!({"version":2,"kind":"saved"})))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                Ok::<_, anyhow::Error>(())
+            })
+    }
+}
