@@ -1,0 +1,37 @@
+name: deliveryring-injection-ledger
+services:
+  ledger:
+    container_name: deliveryring-injection-ledger
+    image: ${TUNE_PROCESSOR_IMAGE:?pin the tested processor image by digest}
+    entrypoint: ["/usr/local/bin/tbt-injection-ledger"]
+    environment:
+      TBT_INJECTION_LEDGER_DB: /home/history/injection-ledger.sqlite
+    network_mode: host
+    user: "1000:1000"
+    volumes:
+      - ledger-state:/home/history
+      - type: bind
+        source: ${TUNE_ARCHIVE_STATE_DIR:?set the collector catalog directory}
+        target: /catalog
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TUNE_ARCHIVE_SPOOL_DIR:?set the collector spool directory}
+        target: /spool
+        read_only: true
+        bind:
+          create_host_path: false
+    command: ["serve", "--spool", "/spool", "--clock-url", "${TCLK_REDIS_URL:-redis://bidaqt-tclk.fnal.gov:6379/0}", "--result-url", "${TUNE_REDIS_URL:-redis://127.0.0.1:6391/0}"]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.5
+    mem_limit: 192m
+    pids_limit: 32
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "2"}
+volumes:
+  ledger-state:
