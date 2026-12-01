@@ -59,3 +59,27 @@ Run the fixture tests from the repository root with `python3 -m unittest discove
 The November 21, 2026 replay includes 266 selected shots, 135 from the horizontal acquisition period and 131 from the vertical. Comparing both planes of every verified package with the reference tables reproduced 55 trusted BPMs per plane, three House 6 slips, 34,048 offset blocks, 130,872 dense spectral windows and 65,968 phase windows. The ensemble tune steps were +0.008876335 horizontally and −0.007319416 vertically. The shot-step, orbit-mode and two phase-model CSVs matched the historical outputs byte for byte, including the delayed-settling time constants of 372.05 and 414.22 turns.
 
 Using only the first 30 selected shots as one setting gave +0.008859832 and −0.007189532. The delayed-settling fits used 30 shots per plane, with time constants of 367.48 and 417.21 turns. The standard-layout synthetic recovery passed 138 of 138 judged checks.
+
+## Check the native injection gate
+
+The archive comparison runs the release binary against a separately calculated NumPy reference for stored turns 2–129 and 338–465. Supply the native three-column optics CSV in the pinned byte representation, the original inventory and the corresponding archive sources. Keep the full FunctionsAtBPMs table used by the transient study separately. Run from the repository root.
+
+```sh
+cargo build --release --locked --example injection_prefix
+.venv/bin/python scripts/injection_study/compare_native.py \
+  --inventory /data/study/holdout-inventory.json \
+  --source /data/captures \
+  --optics /data/calibration/injection-optics.csv \
+  --native target/release/examples/injection_prefix \
+  --output /data/results/native-comparison.jsonl
+```
+
+The loader verifies the package against its receipt and inventory, the manifest against its pinned digest and each position payload against the manifest. Each selected shot must have qualified acquisition-time global and digitizer modes and recorded archive beam evidence. The independent calculation uses the study's spectral routine, then fits the sine and cosine coefficients by least squares and checks overlap with the forward and conjugate optics patterns. The command checks each window's bounds, participating BPM and digitizer counts, original position stream keys and entry IDs, candidates, spatial overlaps, spectral support, acceptance and signed plane delta. Integers, identities and decisions must match exactly. Floating-point values must agree within an absolute tolerance of 1e−9.
+
+The JSONL records contain every selected archive's identity, checksums and native result, including suppressed planes. The command replaces the destination only after the entire comparison passes, then prints accepted-plane counts and the total number of captures. Select the holdout by acquisition time or another rule fixed before inspecting waveforms. Preserve its inventory so rejected signals stay in the denominator.
+
+The November 21 comparison matched all 532 plane decisions on 266 archived captures, with 250 H and 205 V accepted. For the first 128 of 610 chronological archive entries on November 30, separate DGX hosts computed the independent reference on disjoint alternating halves. All 256 decisions matched. The native gates accepted 61 H and 65 V, including 28 captures on both planes. All 67 H and 63 V rejections failed the late-window lattice-overlap threshold. On both dates the largest absolute discrepancy in accepted ΔQ was below 2.3 × 10⁻¹⁶. Full 30,000-turn and 465-turn prefix outputs agreed exactly on the two legacy reference captures. With 129 or 464 turns, the early result remained identical and the late result was unavailable.
+
+### External legacy scalar comparison
+
+Reproducing the historical monitor requires the original horizontal and vertical programs, original fit optics and saved input CSVs, the acquisition macros' channel order and numeric formatting, and a numerical export from the historical scalar logger. Supply these site inputs externally. For each plane, verify the source, optics and raw archive hashes, regenerate the monitor's input CSV from the archived waveform and compare bytes with the saved CSV. Execute the original numerical and publication reductions headless on both input paths in the original library environment, with display and device writes replaced by inert capture functions. Compare the injection amplitude, full orbit drift, original signed tune drift and injection phase with the corresponding float32 logger readbacks at eight decimal places. This eight-scalar regression matched on both input paths in Python 3.9.25, NumPy 2.0.2 and SciPy 1.13.1. The native two-window estimator has separate windows and sign conventions.

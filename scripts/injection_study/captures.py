@@ -59,8 +59,8 @@ def sources(paths, wanted):
     return result
 
 
-def inputs(inventory, settings, paths):
-    """The inventory defines the selected shots; exactly one settings row must match each target."""
+def inventory_records(inventory, paths):
+    """Resolve selected targets to their archive and receipt without inspecting signal quality."""
     records = json.loads(inventory.read_text())
     if not isinstance(records, list):
         raise ValueError('inventory must be a JSON array')
@@ -79,6 +79,13 @@ def inputs(inventory, settings, paths):
         selected[target] = r
     if not selected:
         raise ValueError('empty capture inventory')
+    members = sources(paths, [r['file'] for r in selected.values()])
+    return [(r, members[r['file']], members[r['file'] + '.receipt.json']) for r in selected.values()]
+
+
+def inputs(inventory, settings, paths):
+    records = inventory_records(inventory, paths)
+    selected = {r['target_ms'] for r, _, _ in records}
     meta = pd.read_csv(settings, dtype=str, keep_default_na=False)
     if not {'target_ms', 'setting'}.issubset(meta.columns):
         raise ValueError('settings CSV requires target_ms and setting')
@@ -88,11 +95,11 @@ def inputs(inventory, settings, paths):
     if (set(meta.target_ms) != set(selected) or meta.target_ms.duplicated().any()
             or meta.setting.str.strip().eq('').any()):
         raise ValueError('settings must name each selected target exactly once, with a nonempty setting')
-    members = sources(paths, [r['file'] for r in selected.values()])
-    return meta, [(r, members[r['file']], members[r['file'] + '.receipt.json']) for r in selected.values()]
+    return meta, records
 
 
-def capture(record):
+def verified_waveforms(record):
+    """Verify the complete package before exposing its manifest and exact-length float32 streams."""
     row, archive, receipt_file = record
     target = row['target_ms']
     receipt = json.loads(receipt_file.read())
@@ -136,12 +143,20 @@ def capture(record):
         members.pop('capture_summary.txt', None)  # Optional producer metadata, covered by the archive digest.
         if members:
             raise ValueError(f'{target}: undeclared files in capture')
-    out = dict(target_ms=target, archive=row['file'], panel=str(row.get('panel', row.get('plane', 'all'))))
-    # Keep the configured BPM order. Absent streams and short windows carry missing values.
     layout = manifest['stream_inventory']
     names = [s['source_id'] for s in layout]
     if len(names) != len(set(names)) or not data.keys() <= set(names):
         raise ValueError(f'{target}: manifest stream layout differs from payloads')
+    return manifest, data
+
+
+def capture(record):
+    row = record[0]
+    manifest, data = verified_waveforms(record)
+    target = row['target_ms']
+    layout = manifest['stream_inventory']
+    out = dict(target_ms=target, archive=row['file'], panel=str(row.get('panel', row.get('plane', 'all'))))
+    # Keep the configured BPM order. Absent streams and short windows carry missing values.
     for plane in T.PLANES:
         channels = [s for s in layout if s['plane'] == plane]
         if not channels:
