@@ -10,7 +10,10 @@ Before opening a pull request:
 2. Preserve incomplete and low-quality states explicitly; do not replace them
    with silent fallbacks.
 3. Add or update tests for behavior changes.
-4. Update the relevant user, architecture, or physics documentation.
+4. Add or update a dated entry in the [physics-question log](docs/PHYSICS_QUESTIONS.md)
+   for each logical change and link it from the PR. For maintenance changes,
+   identify the measurement whose accuracy, availability, or reproducibility
+   depends on the change. Update the related operator or analysis instructions.
 5. Run the standard checks:
 
    ```bash

@@ -26,6 +26,8 @@ by the task or question they answer.
 
 ## Understand the system
 
+- The [physics-question log](PHYSICS_QUESTIONS.md) connects each change to a
+  measurement, its validation evidence, and its present limit.
 - [Architecture](ARCHITECTURE.md): modules, data flow, timing, and artifact
   contracts.
 - [Design decisions](DESIGN_DECISIONS.md): rationale and important tradeoffs.

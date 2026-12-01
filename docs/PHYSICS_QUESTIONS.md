@@ -1,0 +1,75 @@
+# Delivery Ring physics questions
+
+Record each logical change under a dated question. Include the observable,
+the reason it requires the change, a reproducible comparison or failure case,
+the result when available, and the limit on its interpretation. A follow-up
+entry should identify what new evidence changed the answer. Link the entry in
+the pull request. The [design decisions](DESIGN_DECISIONS.md) document the
+implementation tradeoffs.
+
+## 2026-12-01 — How much does the coherent tune move on one injection?
+
+Measure the signed fractional tune change separately in H and V between two
+128-turn windows, turns 2–129 and 338–465 inclusive. Turn 1 denotes the first
+stored sample. Report late minus early in both planes. The second window
+captures the rise while both planes still have appreciable coherent motion.
+The older D44 vertical drift uses the opposite sign and different windows.
+
+On November 21 the short-window spectral checks alone accepted 266 H and
+264 V pairs out of 266 recorded shots. Their median changes were +0.00748
+and −0.00650. Truncating each reference acquisition at each measurement
+endpoint checks that an early result uses only samples already received.
+The two identified D44 reference shots supply eight separate legacy scalar
+checks. The independent-day comparison must preserve the frozen windows
+and count all rejected shots. Neither turn number is a calibrated injection
+timestamp.
+
+## 2026-12-01 — Is the observed line consistent with betatron motion?
+
+A common electronic tone can pass a frequency-agreement check across many
+digitizers. Compare the fitted complex BPM amplitudes with the lattice
+phase and beta functions in each window. Require at least 20 participating
+BPMs, normalized overlap of at least 0.80, and an advantage of at least
+0.10 over the conjugate pattern. Record the optics identity, raw candidate,
+participation, and rejection reason. Live beam evidence and the position-only
+archive evidence must be identifiable independently.
+
+In the frozen November 21 replay the spectral and spatial checks together
+accepted 250 H and 205 V pairs. With 50 generated windows per plane, the
+initial spatial check rejected every common-phase pickup and accepted
+every generated lattice-pattern signal. It also rejected independent noise.
+The vertical acceptance loss and coherent pickup in real equipment are
+commissioning questions. A fitted phase trajectory using later turns is an
+offline cross-check. A mechanism assignment requires synchronized machine
+readbacks, study-day optics and a controlled response.
+
+## 2026-12-01 — Which injections produce a usable reading before the next one?
+
+Count injection opportunities from an independent qualified clock source.
+Associate waveform identities, measurement revisions, and display observations
+with each pulse. Preserve distinct outcomes for an absent capture, a measured
+absence of beam, a rejected spectral candidate, a clock gap, and missing
+display evidence. A late reference observation belongs to the original pulse.
+The motivation for a fast result separate from the longer FFT is the interval
+available for a decision before the next injection.
+
+The November 21 clock and capture records provide 268 reference events,
+266 captured pulses and two missing captures. Their observed association
+offset was 253–255 ms on that date. A new operating mode needs its own
+association check. Record acquisition time, publication time and the first
+observed client render with their clock sources. Report coverage by plane,
+median and 95th-percentile latency, misses and unknowns over 100 consecutive
+expected injections. Historical replay establishes algorithm and matching
+behavior. Fresh beam and a visible client establish operational performance.
+
+## 2026-12-01 — Does the transient repeat under another machine setting?
+
+Run the same alignment, spectral, phase, orbit, and momentum analyses using
+an explicit capture inventory, optics version, and per-shot settings. Keep
+original pulse identities when grouping results. A 30-shot setting should
+return either a measured quantity with its support or an explicit reason the
+sample is insufficient. Compare the original November 21 run and a smaller
+setting before using the runner for a beam study. The fitted mechanism needs
+study-day chromaticities, sextupole strengths, full lattice functions and
+time-referenced injection waveforms. Record their units, timestamps and source
+with the associated setting.

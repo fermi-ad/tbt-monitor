@@ -2,6 +2,9 @@
 
 This file captures major design choices, why they were made, and what tradeoffs they imply.
 
+The [physics-question log](PHYSICS_QUESTIONS.md) records the measurement that
+motivates each new change and the evidence used to evaluate it.
+
 ## DD-001: Stream-native ingestion with `XREAD BLOCK`
 
 Decision:
