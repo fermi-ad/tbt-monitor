@@ -4,21 +4,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{SourceProvenance, TuneResult, injection::InjectionResult};
+use super::{
+    SourceProvenance, TuneResult,
+    injection::{EARLY_TUNE_MAX_TURN, EarlyTunePoint, EarlyTuneTrajectory, InjectionResult},
+};
 
 mod store;
-pub use store::{contains_shot, read, update_trajectory, upsert_shot};
+pub use store::{contains_shot, read, update_trajectory, upsert_shot, upsert_shot_with_early};
 
 pub const CAPACITY: usize = 200;
 const FIRST: usize = 2;
-const LAST: usize = 465;
-const SAMPLES: usize = LAST - FIRST + 1;
+const LEGACY_LAST_TURN: usize = 465;
+pub const MAX_ORBIT_TURN: usize = EARLY_TUNE_MAX_TURN;
+const MAX_ORBIT_SAMPLES: usize = MAX_ORBIT_TURN - FIRST + 1;
 
 pub type Layout = BTreeMap<String, Vec<String>>;
 type ByPlane<T> = BTreeMap<String, T>;
 
 /// A beam gate has independently confirmed this acquisition. Missing BPMs retain
-/// their slots. Values are mm on turns 2..=465; invalid samples are represented by NaN.
+/// their slots. Values are mm starting at stored turn 2, through turn 1000 at
+/// most. Unqualified samples are NaN and a short array leaves a gap after it.
 pub struct BeamShot {
     pub id: String,
     pub source_time_ms: u64,
@@ -36,16 +41,28 @@ pub enum OrbitSlice {
     Early,
     Late,
     Turn(u16),
+    Range {
+        start: u16,
+        end: u16,
+    },
 }
 
 impl OrbitSlice {
-    fn index(self) -> Result<usize> {
-        match self {
-            Self::Early => Ok(0),
-            Self::Late => Ok(1),
-            Self::Turn(turn) if (FIRST..=LAST).contains(&(turn as usize)) => Ok(turn as usize),
-            Self::Turn(_) => anyhow::bail!("orbit turn must be 2 through 465"),
-        }
+    /// The first two stored slots are compatibility means. All other slots
+    /// have the same index as their one-based stored turn.
+    fn slots(self) -> Result<(usize, usize)> {
+        let (start, end, max) = match self {
+            Self::Early => return Ok((0, 1)),
+            Self::Late => return Ok((1, 1)),
+            Self::Turn(turn) => (turn, turn, LEGACY_LAST_TURN),
+            Self::Range { start, end } => (start, end, MAX_ORBIT_TURN),
+        };
+        let (start, end) = (usize::from(start), usize::from(end));
+        ensure!(
+            start >= FIRST && start <= end && end <= max,
+            "orbit requires 2 <= start <= end <= {max}"
+        );
+        Ok((start, end - start + 1))
     }
 }
 
@@ -56,15 +73,17 @@ impl<'de> Deserialize<'de> for OrbitSlice {
         enum Wire {
             Label(String),
             Turn(u16),
+            Range { start: u16, end: u16 },
         }
-        match Wire::deserialize(deserializer)? {
-            Wire::Label(s) if s == "early" => Ok(Self::Early),
-            Wire::Label(s) if s == "late" => Ok(Self::Late),
-            Wire::Turn(t) if (FIRST..=LAST).contains(&(t as usize)) => Ok(Self::Turn(t)),
-            _ => Err(serde::de::Error::custom(
-                "orbit must be early, late or a stored turn from 2 through 465",
-            )),
-        }
+        let slice = match Wire::deserialize(deserializer)? {
+            Wire::Label(s) if s == "early" => Self::Early,
+            Wire::Label(s) if s == "late" => Self::Late,
+            Wire::Turn(turn) => Self::Turn(turn),
+            Wire::Range { start, end } => Self::Range { start, end },
+            Wire::Label(_) => return Err(serde::de::Error::custom("unknown legacy orbit window")),
+        };
+        slice.slots().map_err(serde::de::Error::custom)?;
+        Ok(slice)
     }
 }
 
@@ -88,6 +107,10 @@ pub struct Plane {
     pub trajectory: Vec<(f64, Option<f64>)>,
     pub original_trajectory_points: usize,
     pub orbit: Vec<Option<f32>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub orbit_counts: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub early_trajectory: Vec<EarlyTunePoint>,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +119,8 @@ pub struct Shot {
     pub source_time_ms: u64,
     pub orbit_evidence: String,
     pub calibration_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub early_tune_evidence: Option<&'static str>,
     #[serde(flatten)]
     pub planes: ByPlane<Plane>,
 }
@@ -199,8 +224,8 @@ fn projected_trajectories(result: &TuneResult) -> ByPlane<Trajectory> {
         .collect()
 }
 
-/// Store orbit slices contiguously, allowing a bounded SQL substr() to read
-/// precisely one selected turn or average without materializing all waveforms.
+/// Store orbit samples in turn order. The precomputed means keep legacy reads
+/// cheap. A range query reads only the selected part of the retained prefix.
 fn encode_orbit(shot: &BeamShot) -> Result<(usize, Vec<u8>)> {
     ensure!(
         shot.bpms.len() == 2 && shot.positions.len() == 2,
@@ -227,8 +252,8 @@ fn encode_orbit(shot: &BeamShot) -> Result<(usize, Vec<u8>)> {
                 "invalid or duplicate BPM name"
             );
             ensure!(
-                values.is_empty() || values.len() == SAMPLES,
-                "wrong number of samples for {id}"
+                values.len() <= MAX_ORBIT_SAMPLES,
+                "too many orbit samples for {id}"
             );
             channels.push(if shot.calibration_sha256.is_some() {
                 values.as_slice()
@@ -238,12 +263,13 @@ fn encode_orbit(shot: &BeamShot) -> Result<(usize, Vec<u8>)> {
         }
     }
     ensure!(!channels.is_empty(), "empty BPM layout");
-    let mut bytes = Vec::with_capacity(channels.len() * 4 * (SAMPLES + 2));
+    let samples = channels.iter().map(|c| c.len()).max().unwrap_or(0);
+    let mut bytes = Vec::with_capacity(channels.len() * 4 * (samples + 2));
     for start in [0, 338 - FIRST] {
         for ch in &channels {
             let mut sum = 0.0f64;
             let mut n = 0;
-            for &value in ch.get(start..start + 128).unwrap_or_default() {
+            for &value in ch.iter().skip(start).take(128) {
                 if value.is_finite() {
                     sum += f64::from(value);
                     n += 1;
@@ -257,7 +283,7 @@ fn encode_orbit(shot: &BeamShot) -> Result<(usize, Vec<u8>)> {
             bytes.extend_from_slice(&mean.to_le_bytes());
         }
     }
-    for turn in 0..SAMPLES {
+    for turn in 0..samples {
         for ch in &channels {
             let value = ch
                 .get(turn)

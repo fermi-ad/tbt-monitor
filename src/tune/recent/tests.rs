@@ -3,7 +3,8 @@ use super::*;
 use std::path::Path;
 
 fn shot(n: u64) -> BeamShot {
-    let mut h = vec![f32::NAN; SAMPLES];
+    // Keep the old on-disk length to exercise reads across the upgrade.
+    let mut h = vec![f32::NAN; LEGACY_LAST_TURN - FIRST + 1];
     h[0] = 1.0;
     h[127] = 3.0;
     h[336] = 8.0;
@@ -81,6 +82,27 @@ fn page(dir: &Path, limit: usize, slice: OrbitSlice) -> Result<Page> {
     Ok(p)
 }
 
+fn early_tunes(q: f64) -> EarlyTuneTrajectory {
+    use super::super::injection::{
+        EARLY_TUNE_FIRST_TURN, EARLY_TUNE_STEP_TURNS, EARLY_TUNE_WINDOW_TURNS,
+    };
+    let points: Vec<_> = (EARLY_TUNE_FIRST_TURN
+        ..=EARLY_TUNE_MAX_TURN - EARLY_TUNE_WINDOW_TURNS + 1)
+        .step_by(EARLY_TUNE_STEP_TURNS)
+        .map(|start| EarlyTunePoint {
+            turn_start_1: start,
+            turn_stop_1: start + EARLY_TUNE_WINDOW_TURNS - 1,
+            q: (start != 26).then_some(q),
+            reasons: if start == 26 {
+                vec!["low_spatial_overlap".into()]
+            } else {
+                vec![]
+            },
+        })
+        .collect();
+    [("H".into(), points.clone()), ("V".into(), points)].into()
+}
+
 #[test]
 fn gate_order_readonly_masks_windows_and_revisions() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -122,6 +144,112 @@ fn gate_order_readonly_masks_windows_and_revisions() -> Result<()> {
         read(dir, 20, OrbitSlice::Late, Some(&early.revision))?,
         Read::Page(_)
     ));
+    Ok(())
+}
+
+#[test]
+fn shared_range_preserves_legacy_rows_and_reports_exact_bpm_support() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    upsert_shot(dir, &shot(100))?;
+    let range = OrbitSlice::Range {
+        start: 465,
+        end: 512,
+    };
+    let before = page(dir, 2, range)?;
+    assert_eq!(before.shots[0].planes["H"].orbit, [Some(12.)]);
+    assert_eq!(before.shots[0].planes["H"].orbit_counts, [1]);
+    assert_eq!(before.shots[0].planes["V"].orbit, [None]);
+    assert_eq!(before.shots[0].planes["V"].orbit_counts, [0]);
+
+    let mut extended = shot(200);
+    let h = &mut extended.positions.get_mut("H").unwrap()[0];
+    h.resize(MAX_ORBIT_SAMPLES, f32::NAN);
+    h[466 - FIRST] = 20.;
+    h[512 - FIRST] = -8.;
+    h[513 - FIRST] = 100.;
+    h[1000 - FIRST] = -13.;
+    let new_bpm = vec![2.; MAX_ORBIT_SAMPLES];
+    extended
+        .bpms
+        .get_mut("H")
+        .unwrap()
+        .insert(0, "HP203".into());
+    extended.positions.get_mut("H").unwrap().insert(0, new_bpm);
+    upsert_shot(dir, &extended)?;
+    let p = page(dir, 2, range)?;
+    assert_ne!(p.revision, before.revision);
+    assert_eq!(p.bpms["H"], ["HP203", "HP101"]);
+    // The old shot has no HP203 slot and no coverage past its original turn 465.
+    assert_eq!(p.shots[0].planes["H"].orbit, [None, Some(12.)]);
+    assert_eq!(p.shots[0].planes["H"].orbit_counts, [0, 1]);
+    // Include both interval endpoints and exclude the following turn.
+    assert_eq!(p.shots[1].planes["H"].orbit, [Some(2.), Some(8.)]);
+    assert_eq!(p.shots[1].planes["H"].orbit_counts, [48, 3]);
+
+    assert!(matches!(
+        read(dir, 2, range, Some(&p.revision))?,
+        Read::Unchanged(_)
+    ));
+    let turn = OrbitSlice::Range {
+        start: 1000,
+        end: 1000,
+    };
+    let end = page(dir, 2, turn)?;
+    assert_ne!(end.revision, p.revision);
+    assert_eq!(end.shots[0].planes["H"].orbit, [None, None]);
+    assert_eq!(end.shots[0].planes["H"].orbit_counts, [0, 0]);
+    assert_eq!(end.shots[1].planes["H"].orbit, [Some(2.), Some(-13.)]);
+    assert_eq!(end.shots[1].planes["H"].orbit_counts, [1, 1]);
+    Ok(())
+}
+
+#[test]
+fn early_tunes_attach_to_current_shot_with_live_evidence_precedence() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let live = shot(100);
+    let slice = OrbitSlice::Range { start: 2, end: 512 };
+    upsert_shot(dir, &live)?;
+    update_trajectory(dir, &long(&live, 2, 0.66))?;
+    let old = page(dir, 20, slice)?;
+    assert!(old.shots[0].planes["H"].early_trajectory.is_empty());
+    assert_eq!(old.shots[0].early_tune_evidence, None);
+
+    let mut archived = shot(100);
+    archived.id = "spill_100".into();
+    archived.orbit_evidence = "archive_gate".into();
+    upsert_shot_with_early(dir, &archived, &early_tunes(0.64))?;
+    let seeded = page(dir, 20, slice)?;
+    assert_ne!(seeded.revision, old.revision);
+    assert_eq!(seeded.shots.len(), 1);
+    assert_eq!(seeded.shots[0].id, live.id);
+    assert_eq!(seeded.shots[0].orbit_evidence, "live_paired_intensity");
+    assert_eq!(seeded.shots[0].early_tune_evidence, Some("archive_gate"));
+    assert_eq!(
+        seeded.shots[0].planes["H"].early_trajectory[0].q,
+        Some(0.64)
+    );
+    assert_eq!(seeded.shots[0].planes["H"].early_trajectory[1].q, None);
+
+    let mut uncalibrated = live;
+    uncalibrated.calibration_sha256 = None;
+    upsert_shot_with_early(dir, &uncalibrated, &early_tunes(0.67))?;
+    let updated = page(dir, 20, slice)?;
+    assert_ne!(updated.revision, seeded.revision);
+    assert_eq!(
+        updated.shots[0].early_tune_evidence,
+        Some("paired_live_intensity")
+    );
+    assert_eq!(
+        updated.shots[0].planes["H"].early_trajectory[0].q,
+        Some(0.67)
+    );
+    assert_eq!(updated.shots[0].planes["H"].orbit_counts, [4]);
+    assert_eq!(updated.shots[0].planes["H"].trajectory[0].1, Some(0.66));
+    upsert_shot_with_early(dir, &archived, &early_tunes(0.68))?;
+    let still_live = page(dir, 20, slice)?;
+    assert_eq!(still_live.revision, updated.revision);
     Ok(())
 }
 
@@ -272,6 +400,7 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
             )
         })
         .collect();
+    let early = early_tunes(0.650123456789012);
     let shots = (0..CAPACITY)
         .map(|i| {
             let planes = ["H", "V"]
@@ -296,6 +425,8 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
                             trajectory,
                             original_trajectory_points: 1024,
                             orbit: vec![Some(-13.123456); 60],
+                            orbit_counts: vec![999; 60],
+                            early_trajectory: early[p].clone(),
                         },
                     )
                 })
@@ -305,6 +436,7 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
                 source_time_ms: 1796059983034 + i as u64,
                 orbit_evidence: "live_paired_intensity".into(),
                 calibration_sha256: Some("f".repeat(64)),
+                early_tune_evidence: Some("paired_live_intensity"),
                 planes,
             }
         })

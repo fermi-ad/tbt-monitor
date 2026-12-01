@@ -28,17 +28,27 @@ processor keeps publishing through query or replay outages.
 
 In BPM Hub, open **Delivery Ring → TUNE → Recent injections**. Choose
 1–200 beam-confirmed injections for this display. The default is 20.
-The trend places the oldest shot on the left and the newest on the right.
-It shows early and late fractional tune or signed ΔQ (late minus early).
-Switch to the trajectory view to compare tune at the measured stored
-turns. Each plane keeps gaps where a measurement was unavailable.
+Use **Range** to choose inclusive stored turns from 2 through 1,000.
+The default is 2–512. Enter one turn for a single-turn orbit.
 
-The orbit view plots the signed centroid in millimetres at each named BPM.
-Choose the mean over turns 2–129, the mean over turns 338–465, or a single
-stored turn from 2 to 465 inclusive. Early mean is the initial selection.
-Live positions use paired intensity and acquisition-time mode evidence.
-The position-only archive carries its recorded beam gate. The display labels
-that source because its per-turn intensity samples are unavailable.
+- **By shot** places the oldest shot on the left and the newest on the right.
+  Signed ΔQ is the last fit minus the first fit among the 128-turn windows
+  that fall entirely within the selected range. The labels give the actual
+  windows. Each shot uses the same two windows. A rejected endpoint leaves
+  the corresponding ΔQ blank.
+- **Tune/turn** overlays the accepted fits at their window centres over
+  the selected range. A new window starts every 24 stored turns, beginning
+  at turn 2. Rejected fits leave gaps. **Full spill** shows the separately
+  calculated longer trajectory.
+- **Orbit** plots the mean of beam-qualified centroid positions in
+  millimetres at each BPM over the selected range. Live positions use paired
+  intensity and acquisition-time mode evidence. An archive can qualify only
+  its recorded beam interval. The display identifies the evidence and shows
+  when fewer turns contribute to a mean than requested.
+
+On the main TUNE page, the fixed injection readout uses turns 2–129 and
+338–465 for its published ΔQ. Within Recent injections, entering 2–465
+chooses those same two fit windows.
 
 Pause holds the displayed shots for inspection. Live restores the newest
 selected count. On entry and reconnect the client requests the selected
@@ -57,7 +67,7 @@ The recent-injection query returns a compact projection in `result_json`.
 | PVA endpoint | Request fields |
 | --- | --- |
 | `DR:TUNE_CAPTURE_LIST_RPC` | `kind` (`saved` or `archive`), optional `limit` (1–50), `before` cursor or `before_ms` |
-| `DR:TUNE_CAPTURE_LIST_RPC` | `kind: "recent_injections"`, `limit` (1–200), `orbit` (`"early"`, `"late"`, or a stored turn 2–465), optional `known_revision` |
+| `DR:TUNE_CAPTURE_LIST_RPC` | `kind: "recent_injections"`, `limit` (1–200), `orbit` (inclusive `{"start":2,"end":512}`, a single stored turn, or `"early"` or `"late"`), optional `known_revision` |
 | `DR:TUNE_CAPTURE_GET_RPC` | Saved capture `id` and `generation` |
 | `DR:TUNE_REPLAY_REQUEST_RPC` | `kind` (`archive` or `saved`), `id`, saved `generation`, optional private `spec` |
 | `DR:TUNE_REPLAY_GET_RPC` | `token` from the replay request |
@@ -68,6 +78,12 @@ Lists include metadata rows and a next cursor with `source_time_ms` and
 when complete. Recalculation uses a copy of the specified settings. Replay
 exports carry the archive identity and provenance, and report per-turn beam
 fraction as unavailable.
+
+The projection includes each early tune fit's stored window bounds, accepted
+Q or null, and rejection reasons when available. Orbit range replies report
+the number of valid samples contributing to each BPM mean. Stores created
+before the range view can be read immediately. The archive seed service
+reconciles their additional data as it verifies recent receipts again.
 
 ## Deployment
 

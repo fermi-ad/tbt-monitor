@@ -114,3 +114,28 @@ For this cohort the signed tune-change trend should have 128 slots, with
 finite early orbit in the cohort. Keep its position in the ring order and
 show a gap. Full-spill trajectories require a longer waveform than these
 465-turn validation prefixes contain.
+
+## 2026-12-01 — Where within injection does tune move?
+
+The fixed change measurement compares a baseline with a later window through
+the rise. Turn 2 skips the contaminated first stored sample. A contiguous
+second 128-turn window would be turns 130–257, centered at 193.5, while
+the November 21 median was still moving. The study placed 90% of the change
+at approximately turn 433 horizontally and turn 375 vertically. The
+original late fit is centred at 401.5, when both planes still have
+appreciable coherent motion.
+
+Use 128-turn fits with the same lattice and data-quality checks every 24
+turns across the first 1,000 stored turns. Plot them at their centres.
+The shared display range initially spans turns 2–512. For the shot-by-shot
+comparison, choose the first and last complete windows in that range before
+looking at each shot's quality. The endpoints are 2–129 and 362–489 at the
+default setting. Shortening the range to 2–465 restores the original
+comparison. Overlapping fits share samples, so the 24-turn step gives
+display spacing and each estimate still has 128 turns of support.
+
+Verify that the original two windows give the same accepted tune and gaps
+as the fixed measurement. In a position-only archive, retain a gap for any
+fit outside its recorded beam gate. The orbit calculation reports how many
+qualified turns contributed because that evidence can also end inside the
+requested range.

@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS aliases(alias TEXT PRIMARY KEY, id TEXT NOT NULL REFE
 CREATE TABLE IF NOT EXISTS positions(id TEXT NOT NULL REFERENCES shots ON DELETE CASCADE, name TEXT NOT NULL, source_key TEXT NOT NULL, entry_id TEXT NOT NULL, PRIMARY KEY(id,name), UNIQUE(name,source_key,entry_id));
 "#;
 
+const EARLY_TUNE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS early_tunes(
+        id TEXT PRIMARY KEY REFERENCES shots ON DELETE CASCADE,
+        rank INTEGER NOT NULL CHECK(rank IN (1,2)),
+        trajectory TEXT NOT NULL
+     )";
+
+const ARCHIVE_RANK: i32 = 1;
+const LIVE_RANK: i32 = 2;
+
 fn reader(dir: &Path) -> Result<Option<Connection>> {
     let path = dir.join(FILENAME);
     if !path.try_exists()? {
@@ -36,9 +45,13 @@ fn reader(dir: &Path) -> Result<Option<Connection>> {
 }
 
 fn has_schema(db: &Connection) -> Result<bool> {
+    has_table(db, "meta")
+}
+
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
         |r| r.get(0),
     )?)
 }
@@ -227,11 +240,25 @@ fn trim(tx: &Transaction<'_>, beam: bool) -> Result<()> {
 }
 
 pub fn upsert_shot(dir: &Path, shot: &BeamShot) -> Result<()> {
+    upsert(dir, shot, None)
+}
+
+/// Persist the early fits with the same verified waveform identity as the orbit.
+/// Archive calculations can fill missing history. Live beam evidence wins a join.
+pub fn upsert_shot_with_early(
+    dir: &Path,
+    shot: &BeamShot,
+    early: &EarlyTuneTrajectory,
+) -> Result<()> {
+    upsert(dir, shot, Some(early))
+}
+
+fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> Result<()> {
     validate_id(&shot.id, shot.source_time_ms)?;
     let keys = position_keys(&shot.sources)?;
     let rank = match shot.orbit_evidence.as_str() {
-        "archive_gate" => 1,
-        "live_paired_intensity" => 2,
+        "archive_gate" => ARCHIVE_RANK,
+        "live_paired_intensity" => LIVE_RANK,
         _ => bail!("unrecognized recent orbit beam evidence"),
     };
     let (width, orbit) = encode_orbit(shot)?;
@@ -247,6 +274,7 @@ pub fn upsert_shot(dir: &Path, shot: &BeamShot) -> Result<()> {
             Ok::<_, anyhow::Error>(serde_json::to_string(&short_tunes(p))?)
         })
         .transpose()?;
+    let early = early.map(encode_early_tunes).transpose()?;
     write(dir, |tx| {
         let Some(id) = associate(tx, &shot.id, shot.source_time_ms, &keys)? else {
             return Ok(false);
@@ -268,9 +296,51 @@ pub fn upsert_shot(dir: &Path, shot: &BeamShot) -> Result<()> {
                 params![id, summary, rank],
             )?;
         }
+        let early_changed = if let Some(trajectory) = early {
+            tx.execute(EARLY_TUNE_SCHEMA, [])?;
+            tx.execute(
+                "INSERT INTO early_tunes(id,rank,trajectory) VALUES(?1,?2,?3)
+                 ON CONFLICT(id) DO UPDATE SET rank=excluded.rank, trajectory=excluded.trajectory
+                 WHERE early_tunes.rank <= excluded.rank
+                   AND (early_tunes.rank IS NOT excluded.rank
+                        OR early_tunes.trajectory IS NOT excluded.trajectory)",
+                params![id, rank, trajectory],
+            )?
+        } else {
+            0
+        };
         trim(tx, true)?;
-        Ok(orbit_changed + tune_changed > 0)
+        Ok(orbit_changed + tune_changed + early_changed > 0)
     })
+}
+
+fn encode_early_tunes(trajectory: &EarlyTuneTrajectory) -> Result<String> {
+    use super::super::injection::{
+        EARLY_TUNE_FIRST_TURN, EARLY_TUNE_STEP_TURNS, EARLY_TUNE_WINDOW_TURNS,
+    };
+    let starts = (EARLY_TUNE_FIRST_TURN..=EARLY_TUNE_MAX_TURN - EARLY_TUNE_WINDOW_TURNS + 1)
+        .step_by(EARLY_TUNE_STEP_TURNS);
+    ensure!(trajectory.len() == 2, "early tune requires both planes");
+    for plane in ["H", "V"] {
+        let points = trajectory.get(plane).context("missing early tune plane")?;
+        ensure!(
+            points.len() == starts.clone().count(),
+            "wrong number of early tune windows"
+        );
+        for (point, start) in points.iter().zip(starts.clone()) {
+            ensure!(
+                point.turn_start_1 == start
+                    && point.turn_stop_1 == start + EARLY_TUNE_WINDOW_TURNS - 1
+                    && point
+                        .q
+                        .is_none_or(|q| (0.0..=1.0).contains(&q) && point.reasons.is_empty()),
+                "invalid early tune window on {plane} at turn {start}"
+            );
+        }
+    }
+    let json = serde_json::to_string(trajectory)?;
+    ensure!(json.len() <= 64 * 1024, "early tune payload exceeds 64 KiB");
+    Ok(json)
 }
 
 /// Purely numerical completions cannot confirm an injection. Unmatched
@@ -333,8 +403,8 @@ pub fn contains_shot(dir: &Path, id: &str) -> Result<bool> {
     )?)
 }
 
-fn empty_page(limit: usize, index: usize, known: Option<&str>) -> Read {
-    let revision = format!("empty:{limit}:{index}");
+fn empty_page(limit: usize, slice: &str, known: Option<&str>) -> Read {
+    let revision = format!("empty:{limit}:{slice}");
     if known == Some(&revision) {
         return Read::Unchanged(revision);
     }
@@ -350,29 +420,44 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
         (1..=CAPACITY).contains(&limit),
         "limit must be 1 through 200"
     );
-    let index = orbit.index()?;
+    let (start, length) = orbit.slots()?;
+    let include_counts = matches!(orbit, OrbitSlice::Turn(_) | OrbitSlice::Range { .. });
+    let slice = if let OrbitSlice::Range { start, end } = orbit {
+        format!("{start}-{end}")
+    } else {
+        start.to_string()
+    };
     let Some(mut db) = reader(dir)? else {
-        return Ok(empty_page(limit, index, known));
+        return Ok(empty_page(limit, &slice, known));
     };
     let tx = db.transaction()?;
     if !has_schema(&tx)? {
-        return Ok(empty_page(limit, index, known));
+        return Ok(empty_page(limit, &slice, known));
     }
     let (epoch, count): (String, u64) = tx.query_row(
         "SELECT epoch,revision FROM meta WHERE singleton=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let revision = format!("{epoch}:{count}:{limit}:{index}");
+    let revision = format!("{epoch}:{count}:{limit}:{slice}");
     if known == Some(&revision) {
         return Ok(Read::Unchanged(revision));
     }
-    let mut stmt = tx.prepare(
-        "SELECT id,source_ms,evidence,calibration,layout,summary,trajectory,
-                substr(orbit,1+?1*width*4,width*4)
-         FROM shots WHERE evidence IS NOT NULL ORDER BY source_ms DESC,id DESC LIMIT ?2",
-    )?;
-    let mut rows = stmt.query(params![index, limit])?;
+    let (early_columns, early_join) = if has_table(&tx, "early_tunes")? {
+        (
+            "early_tunes.rank,early_tunes.trajectory",
+            "LEFT JOIN early_tunes USING(id)",
+        )
+    } else {
+        ("NULL,NULL", "")
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT shots.id,source_ms,evidence,calibration,layout,summary,shots.trajectory,width,
+                substr(orbit,1+?1*width*4,?2*width*4),{early_columns}
+         FROM shots {early_join} WHERE evidence IS NOT NULL
+         ORDER BY source_ms DESC,shots.id DESC LIMIT ?3"
+    ))?;
+    let mut rows = stmt.query(params![start, length, limit])?;
     let mut layouts: Vec<Layout> = Vec::new();
     let mut bpms: Layout = [("H".into(), vec![]), ("V".into(), vec![])].into();
     let mut shots = Vec::new();
@@ -382,10 +467,22 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
             serde_json::from_str(row.get_ref(5)?.as_str_or_null()?.unwrap_or("{}"))?;
         let mut trajectories: ByPlane<Trajectory> =
             serde_json::from_str(row.get_ref(6)?.as_str_or_null()?.unwrap_or("{}"))?;
-        let bytes = row.get_ref(7)?.as_blob()?;
-        let mut values = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        let width: usize = row.get(7)?;
+        ensure!(
+            (1..=120).contains(&width) && layout.values().map(Vec::len).sum::<usize>() == width,
+            "invalid recent history width"
+        );
+        let (values, counts) = project_orbit(row.get_ref(8)?.as_blob()?, width, length)?;
+        let early_evidence = match row.get(9)? {
+            Some(ARCHIVE_RANK) => Some("archive_gate"),
+            Some(LIVE_RANK) => Some("paired_live_intensity"),
+            None => None,
+            Some(_) => bail!("invalid stored early tune evidence"),
+        };
+        let mut early: EarlyTuneTrajectory =
+            serde_json::from_str(row.get_ref(10)?.as_str_or_null()?.unwrap_or("{}"))?;
+        let mut values = values.into_iter();
+        let mut counts = counts.into_iter();
         let mut planes = ByPlane::new();
         for name in ["H", "V"] {
             let ids = layout.get(name).context("invalid recent history layout")?;
@@ -396,11 +493,7 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
                 }
             }
             let traj = trajectories.remove(name).unwrap_or_default();
-            let orbit: Vec<_> = values
-                .by_ref()
-                .take(ids.len())
-                .map(|v| v.is_finite().then_some(v))
-                .collect();
+            let orbit: Vec<_> = values.by_ref().take(ids.len()).collect();
             ensure!(orbit.len() == ids.len(), "incomplete orbit slice");
             planes.insert(
                 name.into(),
@@ -409,6 +502,12 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
                     trajectory: traj.points,
                     original_trajectory_points: traj.original,
                     orbit,
+                    orbit_counts: if include_counts {
+                        counts.by_ref().take(ids.len()).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    early_trajectory: early.remove(name).unwrap_or_default(),
                 },
             );
         }
@@ -417,6 +516,7 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
             source_time_ms: row.get(1)?,
             orbit_evidence: row.get(2)?,
             calibration_sha256: row.get(3)?,
+            early_tune_evidence: early_evidence,
             planes,
         });
         layouts.push(layout);
@@ -426,13 +526,20 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
     for (shot, layout) in shots.iter_mut().zip(layouts) {
         for (plane, data) in &mut shot.planes {
             if bpms[plane] != layout[plane] {
-                let values: BTreeMap<_, _> = layout[plane]
+                let indices: BTreeMap<_, _> = layout[plane]
                     .iter()
-                    .zip(data.orbit.iter().copied())
+                    .enumerate()
+                    .map(|(index, id)| (id, index))
                     .collect();
+                if !data.orbit_counts.is_empty() {
+                    data.orbit_counts = bpms[plane]
+                        .iter()
+                        .map(|id| indices.get(id).map_or(0, |&i| data.orbit_counts[i]))
+                        .collect();
+                }
                 data.orbit = bpms[plane]
                     .iter()
-                    .map(|id| values.get(id).copied().flatten())
+                    .map(|id| indices.get(id).and_then(|&i| data.orbit[i]))
                     .collect();
             }
         }
@@ -443,4 +550,35 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
         bpms,
         shots,
     }))
+}
+
+/// The SQL projection can end before the requested last turn when an older
+/// shot has fewer retained samples. Keep its missing samples out of the mean.
+fn project_orbit(
+    bytes: &[u8],
+    width: usize,
+    length: usize,
+) -> Result<(Vec<Option<f32>>, Vec<u16>)> {
+    let row_bytes = width * size_of::<f32>();
+    ensure!(
+        bytes.len().is_multiple_of(row_bytes) && bytes.len() / row_bytes <= length,
+        "invalid recent orbit slice length"
+    );
+    let mut totals = vec![0_f64; width];
+    let mut counts = vec![0_u16; width];
+    for row in bytes.chunks_exact(row_bytes) {
+        for ((total, count), bytes) in totals.iter_mut().zip(&mut counts).zip(row.chunks_exact(4)) {
+            let value = f32::from_le_bytes(bytes.try_into().unwrap());
+            if value.is_finite() {
+                *total += f64::from(value);
+                *count += 1;
+            }
+        }
+    }
+    let mean = totals
+        .into_iter()
+        .zip(&counts)
+        .map(|(total, &count)| (count > 0).then(|| (total / f64::from(count)) as f32))
+        .collect();
+    Ok((mean, counts))
 }

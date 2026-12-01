@@ -11,16 +11,15 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::injection;
+use super::injection::{self, EarlyTuneTrajectory};
 use super::injection_modes::ModeReader;
 use super::injection_output::MeasuredInput;
-use super::recent::{self, BeamShot};
+use super::recent::{self, BeamShot, MAX_ORBIT_TURN};
 use super::runtime::{Source, SourceConfig};
 use super::{InjectionModes, SourceProvenance, SpillInput, TraceInput};
 use crate::archive::gate::{self, GateTrace};
 use crate::archive::runtime::{ArchivePolicy, board_number, channel_matches_board};
 
-const LAST_STORED_TURN: usize = 465;
 const CALIBRATION_PATH: &str = "/app/config/testmode.json";
 const POLICY_PATH: &str = "/app/config/archive-policy.json";
 
@@ -154,7 +153,7 @@ impl Inventory {
         &self,
         input: &MeasuredInput,
         additional_reader: Option<&ModeReader>,
-    ) -> Option<BeamShot> {
+    ) -> Option<(BeamShot, EarlyTuneTrajectory)> {
         if input.synthetic {
             return None;
         }
@@ -171,7 +170,8 @@ impl Inventory {
         let modes = injection::checked_modes(input, proof, &self.policy);
         let mut shot = self.beam_shot(input, &modes)?;
         shot.injection = input.injection().cloned();
-        Some(shot)
+        let early = injection::early_trajectory_live(input, &modes);
+        Some((shot, early))
     }
 
     fn beam_shot(&self, input: &SpillInput, modes: &InjectionModes) -> Option<BeamShot> {
@@ -270,24 +270,29 @@ impl Inventory {
 }
 
 fn orbit_samples(trace: &TraceInput, offset: f32, slope: f32) -> Vec<f32> {
-    // Stored turn 1 is payload index 0 on both tune and orbit. Keep invalid
-    // or short samples as missing and never divide a signed orbit by its RMS.
-    let mut mm = vec![f32::NAN; LAST_STORED_TURN - 1];
-    if let Some(intensity) = &trace.intensity {
-        for (slot, (&raw, &charge)) in mm
-            .iter_mut()
-            .zip(trace.samples.iter().zip(intensity).skip(1))
-        {
+    // Stored turn 1 is payload index 0. Preserve unavailable and
+    // non-beam samples as gaps in the selected range.
+    let Some(intensity) = &trace.intensity else {
+        return Vec::new();
+    };
+    trace
+        .samples
+        .iter()
+        .zip(intensity)
+        .take(MAX_ORBIT_TURN)
+        .skip(1)
+        .map(|(&raw, &charge)| {
             let position = offset + raw * slope;
             if charge.is_finite()
                 && f64::from(charge) > trace.beam_threshold
                 && position.is_finite()
             {
-                *slot = position;
+                position
+            } else {
+                f32::NAN
             }
-        }
-    }
-    mm
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -335,8 +340,9 @@ impl RecentFeed {
             .name("recent-injections".into())
             .spawn(move || {
                 for input in receiver {
-                    if let Some(shot) = inventory.capture(&input, additional_reader.as_ref())
-                        && let Err(error) = recent::upsert_shot(&state, &shot)
+                    if let Some((shot, early)) =
+                        inventory.capture(&input, additional_reader.as_ref())
+                        && let Err(error) = recent::upsert_shot_with_early(&state, &shot, &early)
                     {
                         eprintln!("Recent injection {} could not be saved: {error:#}", shot.id);
                     }
@@ -443,7 +449,7 @@ mod tests {
         assert!(shot.injection.is_none());
         assert_eq!(shot.bpms["H"], ["HP101", "HP219", "HP301"]);
         let row = &shot.positions["H"][0];
-        assert_eq!(row.len(), 464);
+        assert_eq!(row.len(), 511);
         assert_eq!(row[0], -0.25 * 70.9);
         assert!(row[1].is_nan() && row[2].is_nan());
         assert_eq!(row[463], 0.5 * 70.9);
@@ -533,7 +539,7 @@ mod tests {
         }
         input.injection_modes = Some(modes);
         let input = MeasuredInput::new(input);
-        let shot = inv.capture(&input, None).unwrap();
+        let (shot, early) = inv.capture(&input, None).unwrap();
         // Even an invalid fit for both planes is still a confirmed beam injection.
         assert!(
             shot.injection
@@ -542,6 +548,7 @@ mod tests {
                 .values()
                 .all(|p| p.delta_q.is_none())
         );
+        assert!(early.values().flatten().all(|w| w.q.is_none()));
         inv.policy.mode_max_gap_ms = 300;
         assert!(inv.capture(&input, None).is_none());
     }

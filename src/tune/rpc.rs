@@ -392,12 +392,34 @@ mod tests {
                     serde_json::from_str::<Value>(&next.meta_json)?["status"],
                     "ok"
                 );
+                request["orbit"] = json!({"start":2,"end":512});
+                let range: Value = serde_json::from_str(
+                    &service
+                        .tune_capture_list(rpc(request.clone()))
+                        .await?
+                        .into_inner()
+                        .result_json,
+                )?;
+                assert_ne!(request["known_revision"], range["revision"]);
+                request["known_revision"] = range["revision"].clone();
+                let next = service
+                    .tune_capture_list(rpc(request.clone()))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&next.meta_json)?["status"],
+                    "unchanged"
+                );
                 for (field, invalid) in [
                     ("limit", json!(0)),
                     ("limit", json!(201)),
                     ("orbit", json!(466)),
                     ("orbit", json!(1)),
                     ("orbit", json!("average")),
+                    ("orbit", json!({"start":1,"end":512})),
+                    ("orbit", json!({"start":512,"end":511})),
+                    ("orbit", json!({"start":2,"end":1001})),
+                    ("orbit", json!({"start":2})),
                 ] {
                     let mut bad = request.clone();
                     bad[field] = invalid;
