@@ -1,7 +1,7 @@
 //! Independent publication of the fixed-window injection measurement.
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use super::runtime::Source;
 use super::{SourceProvenance, SpillInput};
 
 const STALE_MS: u64 = 30_000;
+const SKIPPED_KEY: &str = "INJ:SKIPPED_R";
 const KEYS: [&str; 9] = [
     "INJ:RESULT_R",
     "INJ:SOURCE_MS_R",
@@ -31,6 +32,8 @@ const KEYS: [&str; 9] = [
 pub(super) struct MeasuredInput {
     input: SpillInput,
     injection: OnceLock<Option<InjectionResult>>,
+    reader: Option<Arc<super::injection_modes::ModeReader>>,
+    modes: OnceLock<super::InjectionModes>,
 }
 
 impl MeasuredInput {
@@ -38,6 +41,37 @@ impl MeasuredInput {
         Self {
             input,
             injection: OnceLock::new(),
+            reader: None,
+            modes: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn live(input: SpillInput, reader: Arc<super::injection_modes::ModeReader>) -> Self {
+        Self {
+            reader: Some(reader),
+            ..Self::new(input)
+        }
+    }
+
+    pub(super) fn persist(&self, path: &std::path::Path) -> Result<()> {
+        // Live inputs carry the proof fetched by the independent worker. Borrow
+        // multi-megabyte waveforms during serialization. Restored records already
+        // contain their proof and must never query today's mode.
+        #[derive(Serialize)]
+        struct Retained<'a> {
+            #[serde(flatten)]
+            input: &'a SpillInput,
+            injection_modes: &'a super::InjectionModes,
+        }
+        match self.modes.get() {
+            Some(modes) => super::runtime::atomic_json(
+                path,
+                &Retained {
+                    input: &self.input,
+                    injection_modes: modes,
+                },
+            ),
+            None => super::runtime::atomic_json(path, &self.input),
         }
     }
 
@@ -48,8 +82,12 @@ impl MeasuredInput {
     pub(super) fn injection(&self) -> Option<&InjectionResult> {
         self.injection
             .get_or_init(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    injection::measure(&self.input)
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.reader {
+                    Some(reader) => {
+                        let proof = self.modes.get_or_init(|| reader.read(&self.input));
+                        injection::measure_qualified(&self.input, proof)
+                    }
+                    None => injection::measure(&self.input),
                 }))
                 .map_err(|_| {
                     eprintln!(
@@ -81,34 +119,54 @@ enum Observation {
 
 struct Inbox {
     sequence: u64,
+    claimed: bool,
     observation: Observation,
 }
 
 #[derive(Clone)]
 pub(super) struct FastFeed {
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
+    inventory: Arc<HashMap<String, Source>>,
+    audit: mpsc::SyncSender<Envelope>,
 }
 
 impl FastFeed {
     pub(super) fn start(url: String, sources: Vec<Source>) -> Result<Self> {
         let initial = Inbox {
             sequence: 1,
+            claimed: false,
             observation: Observation::Unavailable("awaiting a new source capture".into()),
         };
+        let (audit, skipped) = mpsc::sync_channel(512);
+        let audit_url = url.clone();
+        thread::Builder::new()
+            .name("injection-skipped".into())
+            .spawn(move || publish_skipped(audit_url, skipped))?;
         let feed = Self {
             inbox: Arc::new((Mutex::new(initial), Condvar::new())),
+            inventory: Arc::new(sources.into_iter().map(|s| (s.id.clone(), s)).collect()),
+            audit,
         };
         let worker = feed.clone();
         thread::Builder::new()
             .name("injection-publication".into())
-            .spawn(move || worker.run(url, sources))?;
+            .spawn(move || worker.run(url))?;
         Ok(feed)
     }
 
     fn offer(&self, observation: Observation) {
         let (lock, wake) = &*self.inbox;
         let mut inbox = lock.lock().unwrap();
+        if !inbox.claimed
+            && let Observation::Capture { input, .. } = &inbox.observation
+        {
+            self.skipped(
+                Envelope::metadata(input, &self.inventory),
+                "newer event replaced pending acquisition",
+            );
+        }
         inbox.sequence += 1;
+        inbox.claimed = false;
         inbox.observation = observation;
         wake.notify_one();
     }
@@ -121,8 +179,30 @@ impl FastFeed {
         self.offer(Observation::Unavailable(reason));
     }
 
-    fn run(self, url: String, sources: Vec<Source>) {
-        let inventory: HashMap<_, _> = sources.into_iter().map(|s| (s.id.clone(), s)).collect();
+    fn skipped(&self, mut record: Envelope, reason: &str) {
+        if record.acquisition_id.is_empty() {
+            return;
+        }
+        record.result_kind = if record.published_at_ms == 0 {
+            "superseded"
+        } else {
+            "skipped"
+        };
+        record.injection = None;
+        record.published_at_ms = 0;
+        record.warnings.push(reason.into());
+        if let Err(error) = self.audit.try_send(record) {
+            eprintln!(
+                "injection skipped-event audit unavailable for {}: buffer full or disconnected",
+                match error {
+                    mpsc::TrySendError::Full(row) | mpsc::TrySendError::Disconnected(row) =>
+                        row.acquisition_id,
+                }
+            );
+        }
+    }
+
+    fn run(self, url: String) {
         let (lock, wake) = &*self.inbox;
         let mut publisher = None;
         let mut sequence = 0;
@@ -133,21 +213,31 @@ impl FastFeed {
         loop {
             let next = {
                 let inbox = lock.lock().unwrap();
-                let (inbox, _) = wake
+                let (mut inbox, _) = wake
                     .wait_timeout_while(inbox, Duration::from_millis(250), |i| {
                         i.sequence == sequence
                     })
                     .unwrap();
-                (inbox.sequence != sequence).then(|| (inbox.sequence, inbox.observation.clone()))
+                (inbox.sequence != sequence).then(|| {
+                    inbox.claimed = true;
+                    (inbox.sequence, inbox.observation.clone())
+                })
             };
             if let Some((id, observation)) = next {
                 sequence = id;
-                record = match observation {
+                let next_record = match observation {
                     Observation::Unavailable(reason) => Envelope::unavailable(reason),
                     Observation::Capture { input, refresh } => {
-                        Envelope::capture(&input, refresh, &inventory)
+                        Envelope::capture(&input, refresh, &self.inventory)
                     }
                 };
+                let previous = std::mem::replace(&mut record, next_record);
+                if !committed {
+                    self.skipped(
+                        previous,
+                        "newer event arrived before confirmed injection publication",
+                    );
+                }
                 committed = false;
                 if lock.lock().unwrap().sequence != sequence {
                     continue;
@@ -178,10 +268,13 @@ impl FastFeed {
                 }
                 let now = now_ms();
                 let current = record.current(now);
-                if committed
-                    && previous_scalars == Some(current)
-                    && last_native.elapsed() < Duration::from_secs(1)
-                {
+                if committed && previous_scalars == Some(current) {
+                    if last_native.elapsed() >= Duration::from_secs(1) {
+                        // Probe transport without creating additional plot points.
+                        redis::cmd("PING")
+                            .query::<String>(publisher.as_mut().unwrap().connection())?;
+                        last_native = Instant::now();
+                    }
                     return Ok(());
                 }
                 if !committed && record.published_at_ms == 0 {
@@ -198,6 +291,54 @@ impl FastFeed {
                 eprintln!("injection publication unavailable: {error:#}");
                 publisher = None;
                 thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+// Independent audit connection: a stalled audit sink cannot hold up native
+// measurements. The queue contains metadata only, never the raw waveform.
+fn publish_skipped(url: String, skipped: mpsc::Receiver<Envelope>) {
+    let mut publisher = None;
+    for mut record in skipped {
+        loop {
+            let result = (|| -> Result<()> {
+                if publisher.is_none() {
+                    let mut restored = Publisher::connect_for(&url, &[SKIPPED_KEY])?;
+                    if record.published_at_ms != 0 {
+                        let existing = redis_io::latest(
+                            restored.connection(),
+                            &format!("{PREFIX}{SKIPPED_KEY}"),
+                        )?;
+                        let bytes = serde_json::to_vec(&record)?;
+                        if existing
+                            .as_ref()
+                            .and_then(|entry| redis_io::payload(&entry.1).ok())
+                            == Some(bytes.as_slice())
+                        {
+                            publisher = Some(restored);
+                            return Ok(());
+                        }
+                    }
+                    publisher = Some(restored);
+                }
+                if record.published_at_ms == 0 {
+                    record.published_at_ms = now_ms();
+                }
+                let bytes = serde_json::to_vec(&record)?;
+                publisher
+                    .as_mut()
+                    .unwrap()
+                    .publish(&[(SKIPPED_KEY, bytes)])?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => break,
+                Err(error) => {
+                    eprintln!("skipped injection audit retry: {error:#}");
+                    publisher = None;
+                    thread::sleep(Duration::from_secs(1));
+                }
             }
         }
     }
@@ -251,7 +392,17 @@ impl Envelope {
     }
 
     fn capture(input: &MeasuredInput, refresh: bool, inventory: &HashMap<String, Source>) -> Self {
-        let injection = input.injection().cloned();
+        let mut record = Self::metadata(input, inventory);
+        record.injection = input.injection().cloned();
+        record.processed_at_ms = now_ms();
+        record.result_kind = if refresh { "source_refresh" } else { "live" };
+        if record.injection.is_none() {
+            record.warnings.push("injection estimator failed".into());
+        }
+        record
+    }
+
+    fn metadata(input: &MeasuredInput, inventory: &HashMap<String, Source>) -> Self {
         let sources = input
             .traces
             .iter()
@@ -267,15 +418,11 @@ impl Envelope {
                 }
             })
             .collect();
-        let mut warnings = input.warnings.clone();
-        if injection.is_none() {
-            warnings.push("injection estimator failed".into());
-        }
         Self {
             schema_version: 1,
             algorithm: injection::ALGORITHM,
             software_version: super::runtime::software_version(),
-            result_kind: if refresh { "source_refresh" } else { "live" },
+            result_kind: "superseded",
             acquisition_id: input.acquisition_id.clone(),
             source_time_ms: input.source_time_ms,
             captured_at_ms: input.captured_at_ms,
@@ -284,8 +431,8 @@ impl Envelope {
             stale_after_ms: STALE_MS,
             synthetic: input.synthetic,
             sources,
-            injection,
-            warnings,
+            injection: None,
+            warnings: input.warnings.clone(),
         }
     }
 
@@ -316,7 +463,12 @@ impl Envelope {
                 .filter(|p| {
                     current
                         && p.state == "valid"
-                        && product.is_some_and(|r| r.beam_evidence == "paired_live_intensity")
+                        && product.is_some_and(|r| {
+                            r.beam_evidence == "paired_live_intensity"
+                                && r.mode_evidence
+                                    .as_ref()
+                                    .is_some_and(|proof| proof.global.qualified)
+                        })
                 })
                 .and_then(|p| p.delta_q)
                 .filter(|q| q.is_finite());
@@ -336,6 +488,7 @@ mod tests {
 
     fn input() -> SpillInput {
         SpillInput {
+            injection_modes: None,
             schema_version: 1,
             acquisition_id: "100000-a".into(),
             source_time_ms: 100_000,
@@ -360,9 +513,48 @@ mod tests {
     }
 
     #[test]
+    fn superseded_capture_retains_identity_without_running_or_publishing_a_measurement() {
+        let (audit, receiver) = mpsc::sync_channel(2);
+        let feed = FastFeed {
+            inbox: Arc::new((
+                Mutex::new(Inbox {
+                    sequence: 1,
+                    claimed: false,
+                    observation: Observation::Unavailable("startup".into()),
+                }),
+                Condvar::new(),
+            )),
+            inventory: Arc::new(HashMap::new()),
+            audit,
+        };
+        let first = Arc::new(MeasuredInput::new(input()));
+        feed.submit(Arc::clone(&first), false);
+        let mut next = input();
+        next.acquisition_id = "100015-b".into();
+        next.source_time_ms = 100_015;
+        feed.submit(Arc::new(MeasuredInput::new(next)), false);
+        let skipped = receiver.try_recv().unwrap();
+        assert_eq!(skipped.result_kind, "superseded");
+        assert_eq!(skipped.acquisition_id, first.acquisition_id);
+        assert_eq!(skipped.source_time_ms, first.source_time_ms);
+        assert!(skipped.injection.is_none() && first.injection.get().is_none());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn current_scalar_requires_fresh_real_beam_and_the_matching_gate() {
         let mut record = Envelope::capture(&MeasuredInput::new(input()), false, &HashMap::new());
         let product = record.injection.as_mut().unwrap();
+        product.mode_evidence = Some(super::super::InjectionModes {
+            interval_start_ms: 98_000,
+            interval_end_ms: 102_000,
+            global: crate::archive::gate::ModeEvidence {
+                qualified: true,
+                reason: "test".into(),
+                samples: vec![],
+            },
+            digitizers: BTreeMap::new(),
+        });
         let plane = product.planes.get_mut("H").unwrap();
         plane.state = "valid".into();
         plane.delta_q = Some(-0.007);

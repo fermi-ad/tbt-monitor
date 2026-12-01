@@ -839,6 +839,7 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
     }
 
     let mut input = SpillInput {
+        injection_modes: serde_json::from_value(manifest.mode_evidence.clone()).ok(),
         schema_version: 1,
         acquisition_id: job.archive.event_id.clone(),
         source_time_ms: job.archive.target_ms,

@@ -187,7 +187,7 @@ fn validate_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-fn redis_url(host: &str, port: u16, db: u32) -> String {
+pub(super) fn redis_url(host: &str, port: u16, db: u32) -> String {
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
@@ -379,7 +379,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         .with_context(|| format!("decode {}", path.display()))
 }
 
-fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(super) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -724,6 +724,7 @@ fn acquisition_loop(
     config: SourceConfig,
     mailbox: Arc<Mutex<SourceMailbox>>,
     fast: FastFeed,
+    modes: Arc<super::injection_modes::ModeReader>,
     mut previous: Option<Arc<MeasuredInput>>,
 ) {
     let cache = Arc::new(Mutex::new(AcquisitionCache::default()));
@@ -888,6 +889,7 @@ fn acquisition_loop(
                 });
             }
             let input = SpillInput {
+                injection_modes: None,
                 schema_version: 1,
                 acquisition_id: acquisition.clone(),
                 source_time_ms: target,
@@ -902,7 +904,7 @@ fn acquisition_loop(
         let mut slot = mailbox.lock().unwrap();
         match captured {
             Ok(input) => {
-                let input = Arc::new(MeasuredInput::new(input));
+                let input = Arc::new(MeasuredInput::live(input, Arc::clone(&modes)));
                 if previous
                     .as_ref()
                     .is_none_or(|prior| !same_input_content(prior, &input))
@@ -1252,8 +1254,9 @@ pub fn serve(options: ServeOptions) -> Result<()> {
     let mailbox = Arc::new(Mutex::new(SourceMailbox::default()));
     let source_mailbox = Arc::clone(&mailbox);
     let fast = FastFeed::start(options.redis_url.clone(), config.sources.clone())?;
+    let modes = Arc::new(super::injection_modes::ModeReader::new(&config)?);
     let restored = latest_input.clone();
-    thread::spawn(move || acquisition_loop(config, source_mailbox, fast, restored));
+    thread::spawn(move || acquisition_loop(config, source_mailbox, fast, modes, restored));
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Job>(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<Completed>(1);
     let persisted_input_path = latest_input_path.clone();
@@ -1261,7 +1264,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         while let Ok(job) = jobs_rx.recv() {
             let mut completed = compute(job);
             // Large raw-array serialization runs off the controls/heartbeat loop.
-            if let Err(error) = atomic_json(&persisted_input_path, completed.input.spill()) {
+            if let Err(error) = completed.input.persist(&persisted_input_path) {
                 completed.persistence_error =
                     Some(format!("raw input persistence failed: {error:#}"));
             }
@@ -1697,6 +1700,7 @@ fn load_captured_bundle(
         });
     }
     let input = SpillInput {
+        injection_modes: None,
         schema_version: 1,
         acquisition_id: format!("captured:{target}"),
         source_time_ms: target,
@@ -1946,6 +1950,7 @@ mod tests {
     #[test]
     fn raw_samples_roundtrip_keeps_length_and_nonfinite_gap() {
         let input = SpillInput {
+            injection_modes: None,
             schema_version: 1,
             acquisition_id: "test".into(),
             source_time_ms: 123,

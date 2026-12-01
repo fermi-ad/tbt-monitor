@@ -1258,6 +1258,7 @@ mod tests {
 
     fn input(traces: Vec<TraceInput>) -> SpillInput {
         SpillInput {
+            injection_modes: None,
             schema_version: 1,
             acquisition_id: "fixture".into(),
             source_time_ms: 1,

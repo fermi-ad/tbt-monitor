@@ -157,7 +157,7 @@ impl Publisher {
         for (suffix, bytes) in values {
             command.arg(bytes).arg(match *suffix {
                 "RESULT_R" => 4,
-                "INJ:RESULT_R" => 512,
+                "INJ:RESULT_R" | "INJ:SKIPPED_R" => 512,
                 _ => 16,
             });
         }

@@ -11,8 +11,10 @@ use rustfft::{Fft, FftPlanner, num_complex::Complex64};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::types::{SpillInput, TraceInput};
-use crate::archive::gate::BeamEvidence;
+use super::redis_io::stream_id;
+use super::types::{InjectionModes, SpillInput, TraceInput};
+use crate::archive::gate::{BeamEvidence, qualify_periodic_history, qualify_state_history};
+use crate::archive::runtime::{ArchivePolicy, unknown_mode, waveform_mode_interval};
 
 pub const ALGORITHM: &str = "injection-tune-delta-v1";
 
@@ -42,6 +44,8 @@ pub struct InjectionResult {
     pub acquisition_id: String,
     pub source_time_ms: u64,
     pub beam_evidence: String,
+    #[serde(default)]
+    pub mode_evidence: Option<InjectionModes>,
     pub optics_table_sha256: Option<String>,
     pub planes: BTreeMap<String, InjectionPlane>,
 }
@@ -53,6 +57,15 @@ pub struct InjectionPlane {
     pub reasons: Vec<String>,
     pub early: InjectionWindow,
     pub late: InjectionWindow,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InjectionSource {
+    pub id: String,
+    pub digitizer: String,
+    pub source_key: String,
+    pub source_stream_id: String,
+    pub intensity_stream_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +81,8 @@ pub struct InjectionWindow {
     pub split_abs_dq: Option<f64>,
     pub n_channels: usize,
     pub n_digitizers: usize,
+    #[serde(default)]
+    pub n_unqualified_mode: usize,
     pub n_usable_positions: usize,
     pub n_missing_optics_or_digitizer: usize,
     pub n_short_position: usize,
@@ -77,6 +92,8 @@ pub struct InjectionWindow {
     pub n_invalid_intensity: usize,
     pub n_weak_beam: usize,
     pub contributing_bpms: Vec<String>,
+    #[serde(default)]
+    pub contributing_sources: Vec<InjectionSource>,
     pub numerical_passed: bool,
     pub reasons: Vec<String>,
 }
@@ -95,6 +112,7 @@ impl InjectionWindow {
             split_abs_dq: None,
             n_channels: 0,
             n_digitizers: 0,
+            n_unqualified_mode: 0,
             n_usable_positions: 0,
             n_missing_optics_or_digitizer: 0,
             n_short_position: 0,
@@ -104,6 +122,7 @@ impl InjectionWindow {
             n_invalid_intensity: 0,
             n_weak_beam: 0,
             contributing_bpms: Vec::new(),
+            contributing_sources: Vec::new(),
             numerical_passed: false,
             reasons: vec![],
         }
@@ -112,14 +131,14 @@ impl InjectionWindow {
 
 #[derive(Clone, Copy)]
 enum Evidence<'a> {
-    Live,
+    Live(Option<&'a InjectionModes>),
     Archive(&'a BeamEvidence),
 }
 
 impl Evidence<'_> {
     fn covers(self, start: usize) -> bool {
         match self {
-            Self::Live => true, // individual BPMs are checked against the same window
+            Self::Live(_) => true, // individual BPMs are checked against the same window
             Self::Archive(proof) => {
                 proof.passed
                     && proof.gate_version == "raw-intensity-fixed-pairs-v1"
@@ -131,10 +150,20 @@ impl Evidence<'_> {
     }
 }
 
-/// Live results require matching position/intensity stream IDs and at least
-/// 95% beam-supported turns for each contributing BPM, in each window.
+/// Retained raw waveforms use their recorded acquisition-time mode history.
 pub fn measure(input: &SpillInput) -> InjectionResult {
-    measure_with(input, Evidence::Live, site_optics())
+    measure_with(
+        input,
+        Evidence::Live(input.injection_modes.as_ref()),
+        site_optics(),
+    )
+}
+
+/// The live reader supplies mode history for this acquisition independently of
+/// the full-spill tune worker. Position and intensity must also share a stream
+/// ID and the BPM must show beam on at least 95% of the turns in each window.
+pub fn measure_qualified(input: &SpillInput, modes: &InjectionModes) -> InjectionResult {
+    measure_with(input, Evidence::Live(Some(modes)), site_optics())
 }
 
 /// Position-only replay. The caller supplies the original beam proof and the
@@ -145,15 +174,81 @@ pub fn measure_archive(input: &SpillInput, evidence: &BeamEvidence) -> Injection
     measure_with(input, Evidence::Archive(evidence), site_optics())
 }
 
+/// Preserve acquisition or transport failures even if some samples were present.
+/// Recheck positive claims against the retained samples and waveform interval so
+/// standalone raw inputs go through the same gates as the live reader.
+fn checked_modes(input: &SpillInput, recorded: &InjectionModes) -> InjectionModes {
+    let policy = ArchivePolicy::default();
+    let mut modes = recorded.clone();
+    let start = modes.interval_start_ms;
+    let end = modes.interval_end_ms;
+    if modes.global.qualified {
+        modes.global = qualify_state_history(&modes.global.samples, start, end);
+    }
+    if modes.global.qualified {
+        let mut low = input.source_time_ms;
+        let mut high = input.source_time_ms;
+        let mut max_samples = 0;
+        for trace in &input.traces {
+            let Ok((ms, _)) = stream_id(&trace.source_stream_id) else {
+                modes.global = unknown_mode("invalid_position_stream_id");
+                break;
+            };
+            low = low.min(ms);
+            high = high.max(ms);
+            max_samples = max_samples.max(trace.samples.len());
+        }
+        let required = waveform_mode_interval(low, high, max_samples, &policy);
+        if start > required.0 || end < required.1 {
+            modes.global = unknown_mode("mode_interval_does_not_cover_acquisition");
+        }
+    }
+    for status in modes.digitizers.values_mut().filter(|s| s.qualified) {
+        *status = qualify_periodic_history(&status.samples, start, end, policy.mode_max_gap_ms);
+    }
+    for trace in &input.traces {
+        modes
+            .digitizers
+            .entry(trace.digitizer.clone())
+            .or_insert_with(|| unknown_mode("missing_digitizer_mode_history"));
+    }
+    modes
+}
+
 fn measure_with(
     input: &SpillInput,
     evidence: Evidence<'_>,
     optics: Result<&Optics, &str>,
 ) -> InjectionResult {
+    let mode_evidence = match evidence {
+        Evidence::Live(Some(modes)) => Some(checked_modes(input, modes)),
+        Evidence::Live(None) => None,
+        Evidence::Archive(_) => input.injection_modes.clone(),
+    };
+    let live = matches!(evidence, Evidence::Live(_));
     let mut planes = BTreeMap::new();
     for (plane, band) in [("H", (0.60, 0.70)), ("V", (0.67, 0.75))] {
         let mut seen = BTreeSet::new();
-        let traces: Vec<_> = input.traces.iter().filter(|t| t.plane == plane).collect();
+        let mut excluded = 0;
+        let traces: Vec<_> = input
+            .traces
+            .iter()
+            .filter(|t| t.plane == plane)
+            .filter(|t| {
+                let eligible = !live
+                    || (!input.synthetic
+                        && mode_evidence.as_ref().is_some_and(|m| {
+                            m.global.qualified
+                                && m.digitizers
+                                    .get(&t.digitizer)
+                                    .is_some_and(|board| board.qualified)
+                        }));
+                if !eligible {
+                    excluded += 1;
+                }
+                eligible
+            })
+            .collect();
         let duplicate = traces.iter().any(|t| !seen.insert(&t.id));
         let windows = [EARLY_START, LATE_START].map(|start| {
             let mut window = match optics {
@@ -161,9 +256,27 @@ fn measure_with(
                 Err(reason) => {
                     let mut window = InjectionWindow::new(start);
                     window.reasons.push(reason.into());
-                    return window;
+                    window
                 }
             };
+            window.n_unqualified_mode = excluded;
+            if live {
+                match &mode_evidence {
+                    None => window.reasons.push("missing_mode_evidence".into()),
+                    Some(modes) if !modes.global.qualified => {
+                        window.reasons.push("unqualified_global_mode".into())
+                    }
+                    Some(_)
+                        if !input.synthetic
+                            && excluded > 0
+                            && (window.n_channels < MIN_CHANNELS
+                                || window.n_digitizers < MIN_DIGITIZERS) =>
+                    {
+                        window.reasons.push("unqualified_digitizer_mode".into())
+                    }
+                    Some(_) => {}
+                }
+            }
             if input.synthetic {
                 window.reasons.push("synthetic_or_unqualified_mode".into());
             }
@@ -213,10 +326,11 @@ fn measure_with(
         acquisition_id: input.acquisition_id.clone(),
         source_time_ms: input.source_time_ms,
         beam_evidence: match evidence {
-            Evidence::Live => "paired_live_intensity",
+            Evidence::Live(_) => "paired_live_intensity",
             Evidence::Archive(_) => "archive_gate",
         }
         .into(),
+        mode_evidence,
         optics_table_sha256: optics.ok().map(|_| OPTICS_TABLE_SHA256.into()),
         planes,
     }
@@ -357,7 +471,7 @@ fn evaluate(
             continue;
         }
         w.n_usable_positions += 1;
-        if matches!(evidence, Evidence::Live) && !paired_beam(trace, start, &mut w) {
+        if matches!(evidence, Evidence::Live(_)) && !paired_beam(trace, start, &mut w) {
             continue;
         }
         members.push(Member {
@@ -369,6 +483,16 @@ fn evaluate(
     }
     members.sort_unstable_by_key(|m| &m.trace.id);
     w.contributing_bpms = members.iter().map(|m| m.trace.id.clone()).collect();
+    w.contributing_sources = members
+        .iter()
+        .map(|m| InjectionSource {
+            id: m.trace.id.clone(),
+            digitizer: m.trace.digitizer.clone(),
+            source_key: m.trace.source_key.clone(),
+            source_stream_id: m.trace.source_stream_id.clone(),
+            intensity_stream_id: m.trace.intensity_stream_id.clone(),
+        })
+        .collect();
     w.n_channels = members.len();
     let groups: BTreeSet<_> = members.iter().map(|m| &m.trace.digitizer).collect();
     w.n_digitizers = groups.len();

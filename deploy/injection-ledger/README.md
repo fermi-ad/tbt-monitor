@@ -24,7 +24,7 @@ docker exec deliveryring-injection-ledger tbt-injection-ledger attest-mode \
   --offset-ms "$OFFSET" --tolerance-ms "$TOLERANCE" --evidence "$STUDY_RECORD"
 ```
 
-The interval includes the start and excludes the end. A calibration applies only within that interval. An unqualified clock has no assigned capture or physical-miss verdict. Exact source IDs link a result to an archived capture when available. A timing match remains a candidate, and each matched position must have a compatible source timestamp. Both fit windows' contributing BPMs must carry exact paired live intensities and match positions archived from the same endpoint, key and entry ID before the report counts a valid plane.
+The interval includes the start and excludes the end. A second pulse with the same event timestamp across Redis epochs retains both clock observations and makes the physical denominator unknown. A calibration applies only within that interval. An unqualified clock has no assigned capture or physical-miss verdict. Exact source IDs link a result to an archived capture when available. A timing match remains a candidate, and each matched position must have a compatible source timestamp. Both fit windows' contributing BPMs must carry exact paired live intensities and match positions archived from the same endpoint, key and entry ID before the report counts a valid plane.
 
 The collector's complete-evidence no-beam gate rejection, unknown mode, missing source evidence, weak fitted tune, missing result and ambiguous association retain separate evidence. A captured shot with no attributable result has a missing-result status after the grace interval. An absent result alone cannot identify work that the producer superseded. Read the preserved envelopes for fit reasons and acquisition IDs.
 
@@ -44,6 +44,8 @@ Import a local client file into the observer through stdin. Re-imports keep the 
 docker exec -i deliveryring-injection-ledger tbt-injection-ledger import-receipts /dev/stdin < client.jsonl
 docker exec deliveryring-injection-ledger tbt-injection-ledger report --start-ms "$START" --count 100
 ```
+
+The optional `--as-of-ms` cuts the event, publication and display timelines at the supplied UTC timestamp. The report uses the evidence currently stored, including later imports and retrospective machine-mode attestations.
 
 The cohort starts at the first observed event on or after the requested timestamp. A fully measurable 100-pulse before-next test needs the following event as well. The report supplies counts, source-health gaps, per-shot candidates, per-plane first usable publication and visible times, nearest-rank p50/p95 and before-next fractions. `published` includes prompt status publications. `H_usable_rendered` and `V_usable_rendered` require a receipt for that exact usable revision and plane. Unknown intervals and missing observations remain explicit. The fixed 15-second comparison is supplemental to the actual next eligible event. Missing terminal receipts give an unknown render latency. A separate clock or a measured machine-mode record is needed to bound unobserved pulses in a clock-source outage.
 

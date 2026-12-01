@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpillInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_modes: Option<InjectionModes>,
     pub schema_version: u32,
     pub acquisition_id: String,
     pub source_time_ms: u64,
@@ -13,6 +15,15 @@ pub struct SpillInput {
     #[serde(default)]
     pub warnings: Vec<String>,
 }
+/// Acquisition-time test-mode readbacks for the fixed-window injection estimate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InjectionModes {
+    pub interval_start_ms: u64,
+    pub interval_end_ms: u64,
+    pub global: crate::archive::gate::ModeEvidence,
+    pub digitizers: BTreeMap<String, crate::archive::gate::ModeEvidence>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceInput {
     pub id: String,

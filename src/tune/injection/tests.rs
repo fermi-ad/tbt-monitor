@@ -1,4 +1,35 @@
 use super::*;
+use crate::archive::gate::ModeSample;
+
+fn fixture_modes(source_ms: u64) -> InjectionModes {
+    let policy = ArchivePolicy::default();
+    let (start, end) = waveform_mode_interval(source_ms, source_ms, 600, &policy);
+    let samples = [start, end].map(|ms| ModeSample {
+        id: format!("{ms}-0"),
+        ms,
+        value: Some(0),
+    });
+    InjectionModes {
+        interval_start_ms: start,
+        interval_end_ms: end,
+        global: qualify_state_history(&samples, start, end),
+        digitizers: (0..6)
+            .map(|j| {
+                (
+                    format!("digit{j}"),
+                    qualify_periodic_history(&samples, start, end, policy.mode_max_gap_ms),
+                )
+            })
+            .collect(),
+    }
+}
+fn live(input: &SpillInput, optics: Result<&Optics, &str>) -> InjectionResult {
+    measure_with(
+        input,
+        Evidence::Live(input.injection_modes.as_ref()),
+        optics,
+    )
+}
 
 fn captured() -> (SpillInput, Optics) {
     let mut traces = Vec::new();
@@ -37,6 +68,7 @@ fn captured() -> (SpillInput, Optics) {
             source_time_ms: 123,
             captured_at_ms: 1000,
             synthetic: false,
+            injection_modes: Some(fixture_modes(123)),
             traces,
             warnings: vec![],
         },
@@ -62,7 +94,7 @@ fn archive_proof() -> BeamEvidence {
 #[test]
 fn signed_windows_are_prefix_invariant() {
     let (mut spill, optics) = captured();
-    let result = measure_with(&spill, Evidence::Live, Ok(&optics));
+    let result = live(&spill, Ok(&optics));
     for (plane, delta) in [("H", 0.0075), ("V", -0.0065)] {
         let p = &result.planes[plane];
         assert_eq!(p.state, "valid", "{p:?}");
@@ -89,7 +121,7 @@ fn signed_windows_are_prefix_invariant() {
     spill.traces.reverse();
     assert_eq!(
         serde_json::to_value(result).unwrap(),
-        serde_json::to_value(measure_with(&spill, Evidence::Live, Ok(&optics))).unwrap()
+        serde_json::to_value(live(&spill, Ok(&optics))).unwrap()
     );
 }
 
@@ -102,7 +134,7 @@ fn live_beam_and_mode_are_qualified_per_member_and_window() {
     // Six unsupported turns pass the 95% cut; seven fail it.
     spill.traces[3].intensity.as_mut().unwrap()[337..343].fill(0.);
     spill.traces[4].intensity.as_mut().unwrap()[337..344].fill(0.);
-    let p = &measure_with(&spill, Evidence::Live, Ok(&optics)).planes["H"];
+    let p = &live(&spill, Ok(&optics)).planes["H"];
     assert_eq!(p.state, "valid", "{p:?}");
     assert_eq!((p.early.n_channels, p.late.n_channels), (22, 20));
     assert_eq!(
@@ -114,14 +146,15 @@ fn live_beam_and_mode_are_qualified_per_member_and_window() {
         (2, 1, 1)
     );
     spill.traces[5].intensity = None;
-    let p = &measure_with(&spill, Evidence::Live, Ok(&optics)).planes["H"];
+    let p = &live(&spill, Ok(&optics)).planes["H"];
     assert_eq!(p.state, "suppressed");
     assert!(p.early.q.is_some() && p.late.q.is_none() && p.delta_q.is_none());
     assert!(p.late.reasons.iter().any(|r| r == "insufficient_channels"));
     spill.synthetic = true;
-    let result = measure_with(&spill, Evidence::Live, Ok(&optics));
+    let result = live(&spill, Ok(&optics));
     assert!(result.planes.values().all(|p| p.delta_q.is_none()));
-    assert!(result.planes["V"].early.numerical_passed);
+    assert_eq!(result.planes["V"].early.n_unqualified_mode, 24);
+    assert!(!result.planes["V"].early.numerical_passed);
 }
 
 #[test]
@@ -131,10 +164,7 @@ fn archive_support_is_distinct_from_per_channel_beam() {
         t.intensity = None;
         t.intensity_stream_id = None;
     }
-    assert_eq!(
-        measure_with(&spill, Evidence::Live, Ok(&optics)).planes["V"].state,
-        "suppressed"
-    );
+    assert_eq!(live(&spill, Ok(&optics)).planes["V"].state, "suppressed");
     let mut proof = archive_proof();
     let r = measure_with(&spill, Evidence::Archive(&proof), Ok(&optics));
     assert_eq!(r.beam_evidence, "archive_gate");
@@ -157,7 +187,7 @@ fn mirror_pick_and_unavailable_calibration_are_rejected() {
     for m in optics.values_mut() {
         *m = m.conj();
     }
-    let r = measure_with(&spill, Evidence::Live, Ok(&optics));
+    let r = live(&spill, Ok(&optics));
     assert_eq!(r.planes["H"].state, "suppressed");
     assert!(r.planes["H"].late.candidate_q.is_some());
     assert!(
@@ -167,7 +197,7 @@ fn mirror_pick_and_unavailable_calibration_are_rejected() {
             .iter()
             .any(|r| r == "ambiguous_spatial_phase")
     );
-    let missing = measure_with(&spill, Evidence::Live, Err("optics_checksum_mismatch"));
+    let missing = live(&spill, Err("optics_checksum_mismatch"));
     assert_eq!(missing.optics_table_sha256, None);
     assert_eq!(missing.planes["V"].state, "unavailable");
     assert!(
@@ -200,15 +230,15 @@ fn short_record_retains_early_measurement_and_digitizer_gate_fails_closed() {
     for t in &mut spill.traces {
         t.samples.truncate(464);
     }
-    let r = measure_with(&spill, Evidence::Live, Ok(&optics));
+    let r = live(&spill, Ok(&optics));
     let p = &r.planes["H"];
     assert!(p.early.q.is_some() && p.late.q.is_none() && p.delta_q.is_none());
     assert_eq!(p.state, "unavailable");
     for t in &mut spill.traces {
-        t.digitizer = "one-board".into();
+        t.digitizer = "digit0".into();
     }
     assert!(
-        measure_with(&spill, Evidence::Live, Ok(&optics)).planes["H"]
+        live(&spill, Ok(&optics)).planes["H"]
             .early
             .reasons
             .iter()
@@ -224,7 +254,7 @@ fn one_missing_member_leaves_twenty_beam_qualified_bpms_on_four_boards() {
         trace.digitizer = format!("digit{}", i % 4);
     }
     input.traces[0].intensity = None;
-    let r = measure_with(&input, Evidence::Live, Ok(&optics));
+    let r = live(&input, Ok(&optics));
     assert_eq!(r.planes["H"].state, "valid");
     assert_eq!(r.planes["V"].state, "unavailable");
     for w in [&r.planes["H"].early, &r.planes["H"].late] {
@@ -239,7 +269,7 @@ fn one_missing_member_leaves_twenty_beam_qualified_bpms_on_four_boards() {
     // Equal to the producer threshold is unqualified. Seven such turns in a
     // 128-turn window leave 121 supported turns, one short of the 95% gate.
     input.traces[1].intensity.as_mut().unwrap()[337..344].fill(200.);
-    let r = measure_with(&input, Evidence::Live, Ok(&optics));
+    let r = live(&input, Ok(&optics));
     let p = &r.planes["H"];
     assert_eq!(p.state, "suppressed");
     assert!(p.early.q.is_some() && p.late.q.is_none() && p.delta_q.is_none());
@@ -255,7 +285,9 @@ fn historical_replay_preserves_acquisition_clock_and_archive_evidence() {
     input.source_time_ms = 1_795_290_421_223;
     input.captured_at_ms = input.source_time_ms + 86_400_000;
     input.acquisition_id = format!("spill_{}", input.source_time_ms);
+    input.injection_modes = Some(fixture_modes(input.source_time_ms));
     for t in &mut input.traces {
+        t.source_stream_id = format!("{}-0", input.source_time_ms);
         t.intensity = None;
         t.intensity_stream_id = None;
     }
@@ -265,8 +297,128 @@ fn historical_replay_preserves_acquisition_clock_and_archive_evidence() {
     assert_eq!(result.beam_evidence, "archive_gate");
     assert_eq!(result.algorithm, ALGORITHM);
     assert_eq!(result.planes["H"].state, "valid");
+    assert_eq!(live(&input, Ok(&optics)).planes["H"].state, "suppressed");
+}
+
+#[test]
+fn unknown_boards_are_excluded_before_quality_support_and_duplicate_checks() {
+    let (mut input, optics) = captured();
+    let modes = input.injection_modes.as_mut().unwrap();
+    modes.digitizers.remove("digit0");
+    // This rejected board must not poison the independently usable boards.
+    input.traces[0].id = input.traces[4].id.clone();
+    input.traces[0].intensity = None;
+    input.traces[1].samples.clear();
+    let result = live(&input, Ok(&optics));
+    let board = &result.mode_evidence.as_ref().unwrap().digitizers["digit0"];
+    assert!(!board.qualified);
+    assert_eq!(board.reason, "missing_digitizer_mode_history");
+    assert_eq!(result.planes["H"].state, "valid");
+    for w in [&result.planes["H"].early, &result.planes["H"].late] {
+        assert_eq!(
+            (
+                w.n_unqualified_mode,
+                w.n_usable_positions,
+                w.n_channels,
+                w.n_digitizers
+            ),
+            (4, 20, 20, 5)
+        );
+        assert_eq!((w.n_missing_intensity, w.n_short_position), (0, 0));
+        assert_eq!(w.contributing_sources.len(), 20);
+        assert!(
+            w.contributing_sources
+                .iter()
+                .all(|s| s.digitizer != "digit0"
+                    && s.source_stream_id == "123-0"
+                    && s.intensity_stream_id.as_deref() == Some("123-0"))
+        );
+    }
+    // A serialized positive flag without its actual periodic brackets is unknown.
+    input
+        .injection_modes
+        .as_mut()
+        .unwrap()
+        .digitizers
+        .get_mut("digit1")
+        .unwrap()
+        .samples
+        .pop();
+    let result = live(&input, Ok(&optics));
     assert_eq!(
-        measure_with(&input, Evidence::Live, Ok(&optics)).planes["H"].state,
-        "suppressed"
+        result.mode_evidence.as_ref().unwrap().digitizers["digit1"].reason,
+        "missing_mode_trailing_sample"
+    );
+    let w = &result.planes["H"].early;
+    assert_eq!(
+        (w.n_unqualified_mode, w.n_channels, w.n_digitizers),
+        (8, 16, 4)
+    );
+    assert!(w.q.is_none() && w.reasons.iter().any(|r| r == "unqualified_digitizer_mode"));
+}
+
+#[test]
+fn absent_legacy_or_uncovered_mode_proof_cannot_contribute() {
+    let (mut input, optics) = captured();
+    let mut serialized = serde_json::to_value(&input).unwrap();
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("injection_modes");
+    let legacy: SpillInput = serde_json::from_value(serialized).unwrap();
+    let result = live(&legacy, Ok(&optics));
+    assert!(result.mode_evidence.is_none());
+    let w = &result.planes["H"].early;
+    assert!(w.reasons.iter().any(|r| r == "missing_mode_evidence"));
+    assert_eq!(
+        (w.n_usable_positions, w.n_channels, w.n_unqualified_mode),
+        (0, 0, 24)
+    );
+    let modes = input.injection_modes.as_mut().unwrap();
+    modes.interval_end_ms -= 1;
+    let result = live(&input, Ok(&optics));
+    assert_eq!(
+        result.mode_evidence.unwrap().global.reason,
+        "mode_interval_does_not_cover_acquisition"
+    );
+    assert!(
+        result
+            .planes
+            .values()
+            .all(|p| p.early.contributing_sources.is_empty() && p.late.q.is_none())
+    );
+    input.injection_modes = Some(fixture_modes(123));
+    input.injection_modes.as_mut().unwrap().global.samples[0].value = Some(1);
+    let result = live(&input, Ok(&optics));
+    assert_eq!(
+        result.mode_evidence.unwrap().global.reason,
+        "test_mode_enabled"
+    );
+    assert!(
+        result.planes["V"]
+            .late
+            .reasons
+            .iter()
+            .any(|r| r == "unqualified_global_mode")
+    );
+}
+
+#[test]
+fn a_rejected_history_is_never_upgraded_by_retained_zero_samples() {
+    let (mut input, optics) = captured();
+    let board = input
+        .injection_modes
+        .as_mut()
+        .unwrap()
+        .digitizers
+        .get_mut("digit0")
+        .unwrap();
+    board.qualified = false;
+    board.reason = "mode_baseline_changed_during_retrieval".into();
+    let result = live(&input, Ok(&optics));
+    assert_eq!(result.planes["H"].late.n_channels, 20);
+    assert_eq!(
+        result.mode_evidence.unwrap().digitizers["digit0"].reason,
+        "mode_baseline_changed_during_retrieval"
     );
 }
