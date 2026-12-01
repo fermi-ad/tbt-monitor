@@ -38,6 +38,12 @@ In the frozen November 21 replay the spectral and spatial checks together
 accepted 250 H and 205 V pairs. With 50 generated windows per plane, the
 initial spatial check rejected every common-phase pickup and accepted
 every generated lattice-pattern signal. It also rejected independent noise.
+The independent replay on the first 128 archived captures by time on
+November 30 accepted 61 H and 65 V pairs. Their median changes were
++0.00909 and −0.00722. Spectral checks alone would have accepted 122 H and
+117 V pairs. Two hosts processed disjoint halves of that sample. The Rust
+and independent numerical implementations agreed on all 512 window
+decisions. These fractions use archived captures as the denominator.
 The vertical acceptance loss and coherent pickup in real equipment are
 commissioning questions. A fitted phase trajectory using later turns is an
 offline cross-check. A mechanism assignment requires synchronized machine
