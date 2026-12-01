@@ -126,6 +126,50 @@ fn signed_windows_are_prefix_invariant() {
 }
 
 #[test]
+fn version_two_lattice_cutoff_applies_to_both_fit_products() {
+    let (input, optics) = captured();
+    for (expected_overlap, accepted) in [(0.70_f64, true), (0.55_f64, false)] {
+        let mut perturbed = optics.clone();
+        let phase_error = expected_overlap.acos();
+        for trace in &input.traces {
+            let sign = if (trace.ring_order as usize).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            *perturbed.get_mut(&trace.id).unwrap() *=
+                Complex64::from_polar(1.0, sign * phase_error);
+        }
+        let fixed = live(&input, Ok(&perturbed));
+        let trajectory = early_trajectory_with(
+            &input,
+            Evidence::Live(fixed.mode_evidence.as_ref()),
+            Ok(&perturbed),
+        );
+        assert_eq!(fixed.algorithm, ALGORITHM);
+        for plane in ["H", "V"] {
+            let result = &fixed.planes[plane];
+            assert_eq!(result.delta_q.is_some(), accepted);
+            for window in [&result.early, &result.late] {
+                let fitted_overlap = window.spatial_overlap.unwrap();
+                assert!((fitted_overlap - expected_overlap).abs() < 0.01);
+                assert_eq!(window.q.is_some(), accepted);
+                assert_eq!(
+                    window.reasons.iter().any(|r| r == "low_spatial_overlap"),
+                    !accepted
+                );
+                let point = trajectory[plane]
+                    .iter()
+                    .find(|p| p.turn_start_1 == window.turn_start_1)
+                    .unwrap();
+                assert_eq!(point.q, window.q);
+                assert_eq!(point.reasons, window.reasons);
+            }
+        }
+    }
+}
+
+#[test]
 fn sliding_windows_match_fixed_measurements_and_rejections() {
     let (mut input, optics) = captured();
     for trace in &mut input.traces {

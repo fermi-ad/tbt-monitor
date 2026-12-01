@@ -1,3 +1,6 @@
+use super::super::injection::{
+    ALGORITHM, EARLY_TUNE_ALGORITHM, LEGACY_ALGORITHM, LEGACY_EARLY_TUNE_ALGORITHM,
+};
 use super::super::{MeasurementSpec, PlaneResult, WindowResult};
 use super::*;
 use std::path::Path;
@@ -72,6 +75,70 @@ fn long(shot: &BeamShot, gen_: u64, q: f64) -> TuneResult {
         )]
         .into(),
         warnings: vec![],
+    }
+}
+
+fn fixed(shot: &BeamShot, algorithm: &str, early_q: f64, late_q: Option<f64>) -> InjectionResult {
+    use super::super::injection::{InjectionPlane, InjectionWindow};
+
+    let window = |start, q: Option<f64>| InjectionWindow {
+        turn_start_1: start,
+        turn_stop_1: start + 127,
+        q,
+        candidate_q: Some(q.unwrap_or(0.658)),
+        spatial_overlap: Some(if q.is_some() { 0.9 } else { 0.7 }),
+        mirror_overlap: Some(0.1),
+        prominence_db: Some(10.),
+        support_fraction: Some(0.9),
+        split_abs_dq: Some(0.),
+        n_channels: 24,
+        n_digitizers: 6,
+        n_unqualified_mode: 0,
+        n_usable_positions: 24,
+        n_missing_optics_or_digitizer: 0,
+        n_short_position: 0,
+        n_nonfinite_position: 0,
+        n_flat_position: 0,
+        n_missing_intensity: 0,
+        n_invalid_intensity: 0,
+        n_weak_beam: 0,
+        contributing_bpms: vec![],
+        contributing_sources: vec![],
+        numerical_passed: q.is_some(),
+        reasons: if q.is_some() {
+            vec![]
+        } else {
+            vec!["low_spatial_overlap".into()]
+        },
+    };
+    InjectionResult {
+        schema_version: 1,
+        algorithm: algorithm.into(),
+        acquisition_id: shot.id.clone(),
+        source_time_ms: shot.source_time_ms,
+        beam_evidence: match shot.orbit_evidence.as_str() {
+            "archive_gate" => "archive_gate",
+            _ => "paired_live_intensity",
+        }
+        .into(),
+        mode_evidence: None,
+        optics_table_sha256: None,
+        planes: [(
+            "H".into(),
+            InjectionPlane {
+                delta_q: late_q.map(|q| q - early_q),
+                state: if late_q.is_some() {
+                    "valid"
+                } else {
+                    "suppressed"
+                }
+                .into(),
+                reasons: vec![],
+                early: window(2, Some(early_q)),
+                late: window(338, late_q),
+            },
+        )]
+        .into(),
     }
 }
 
@@ -215,6 +282,7 @@ fn early_tunes_attach_to_current_shot_with_live_evidence_precedence() -> Result<
     let old = page(dir, 20, slice)?;
     assert!(old.shots[0].planes["H"].early_trajectory.is_empty());
     assert_eq!(old.shots[0].early_tune_evidence, None);
+    assert_eq!(old.shots[0].early_tune_algorithm, None);
 
     let mut archived = shot(100);
     archived.id = "spill_100".into();
@@ -226,6 +294,10 @@ fn early_tunes_attach_to_current_shot_with_live_evidence_precedence() -> Result<
     assert_eq!(seeded.shots[0].id, live.id);
     assert_eq!(seeded.shots[0].orbit_evidence, "live_paired_intensity");
     assert_eq!(seeded.shots[0].early_tune_evidence, Some("archive_gate"));
+    assert_eq!(
+        seeded.shots[0].early_tune_algorithm,
+        Some(EARLY_TUNE_ALGORITHM)
+    );
     assert_eq!(
         seeded.shots[0].planes["H"].early_trajectory[0].q,
         Some(0.64)
@@ -250,6 +322,98 @@ fn early_tunes_attach_to_current_shot_with_live_evidence_precedence() -> Result<
     upsert_shot_with_early(dir, &archived, &early_tunes(0.68))?;
     let still_live = page(dir, 20, slice)?;
     assert_eq!(still_live.revision, updated.revision);
+    Ok(())
+}
+
+#[test]
+fn current_tune_survives_v1_restore_and_upgrade_keeps_legacy_history() -> Result<()> {
+    use rusqlite::{Connection, params};
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let mut live = shot(100);
+    live.injection = Some(fixed(&live, LEGACY_ALGORITHM, 0.65, None));
+    upsert_shot(dir, &live)?;
+    // Reproduce the implicit v1 early data table supported by the range preview.
+    let legacy = Connection::open(dir.join("recent-injections/history.sqlite"))?;
+    legacy.execute(
+        "CREATE TABLE early_tunes(id TEXT PRIMARY KEY REFERENCES shots, rank INTEGER, trajectory TEXT)",
+        [],
+    )?;
+    legacy.execute(
+        "INSERT INTO early_tunes VALUES(?,2,?)",
+        params![live.id, serde_json::to_string(&early_tunes(0.65))?],
+    )?;
+    let slice = OrbitSlice::Range { start: 2, end: 465 };
+    let old = page(dir, 1, slice)?;
+    assert_eq!(old.shots[0].fixed_tune_algorithm, Some(LEGACY_ALGORITHM));
+    assert_eq!(
+        old.shots[0].fixed_tune_evidence,
+        Some("paired_live_intensity")
+    );
+    assert_eq!(
+        old.shots[0].early_tune_algorithm,
+        Some(LEGACY_EARLY_TUNE_ALGORITHM)
+    );
+    assert_eq!(old.shots[0].planes["H"].tune.late, None);
+
+    let mut archive = shot(100);
+    archive.id = "archived-shot".into();
+    archive.orbit_evidence = "archive_gate".into();
+    archive.injection = Some(fixed(&archive, ALGORITHM, 0.65, Some(0.658)));
+    upsert_shot_with_early(dir, &archive, &early_tunes(0.651))?;
+    let archive_seeded = page(dir, 1, slice)?;
+    assert_eq!(archive_seeded.shots[0].id, live.id);
+    assert_eq!(
+        archive_seeded.shots[0].orbit_evidence,
+        "live_paired_intensity"
+    );
+    assert_eq!(
+        archive_seeded.shots[0].fixed_tune_algorithm,
+        Some(ALGORITHM)
+    );
+    assert_eq!(
+        archive_seeded.shots[0].fixed_tune_evidence,
+        Some("archive_gate")
+    );
+    assert_eq!(
+        archive_seeded.shots[0].early_tune_algorithm,
+        Some(EARLY_TUNE_ALGORITHM)
+    );
+    assert_eq!(
+        archive_seeded.shots[0].early_tune_evidence,
+        Some("archive_gate")
+    );
+    assert_eq!(archive_seeded.shots[0].planes["H"].tune.late, Some(0.658));
+
+    let mut restored = long(&live, 2, 0.663);
+    restored.result_kind = "restored".into();
+    restored.injection = live.injection.take();
+    update_trajectory(dir, &restored)?;
+    let with_long = page(dir, 1, slice)?;
+    assert_eq!(with_long.shots[0].planes["H"].tune.late, Some(0.658));
+    assert_eq!(with_long.shots[0].planes["H"].trajectory[0].1, Some(0.663));
+
+    live.injection = Some(fixed(&live, ALGORITHM, 0.65, Some(0.659)));
+    upsert_shot_with_early(dir, &live, &early_tunes(0.65))?;
+    upsert_shot_with_early(dir, &archive, &early_tunes(0.651))?;
+    let updated = page(dir, 1, slice)?;
+    assert_eq!(
+        updated.shots[0].fixed_tune_evidence,
+        Some("paired_live_intensity")
+    );
+    assert_eq!(
+        updated.shots[0].early_tune_evidence,
+        Some("paired_live_intensity")
+    );
+    assert_eq!(updated.shots[0].planes["H"].tune.late, Some(0.659));
+    let legacy_summary: String =
+        legacy.query_row("SELECT summary FROM shots WHERE id=?", [&live.id], |r| {
+            r.get(0)
+        })?;
+    let legacy_summary: ByPlane<ShortTune> = serde_json::from_str(&legacy_summary)?;
+    assert_eq!(legacy_summary["H"].early, Some(0.65));
+    assert_eq!(legacy_summary["H"].late, None);
     Ok(())
 }
 
@@ -436,6 +600,9 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
                 source_time_ms: 1796059983034 + i as u64,
                 orbit_evidence: "live_paired_intensity".into(),
                 calibration_sha256: Some("f".repeat(64)),
+                fixed_tune_algorithm: Some(ALGORITHM),
+                fixed_tune_evidence: Some("paired_live_intensity"),
+                early_tune_algorithm: Some(EARLY_TUNE_ALGORITHM),
                 early_tune_evidence: Some("paired_live_intensity"),
                 planes,
             }

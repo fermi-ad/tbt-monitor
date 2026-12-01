@@ -252,6 +252,35 @@ fn external_logger_and_capture_exports_are_independent() {
 }
 
 #[test]
+fn report_qualifies_both_fixed_fit_methods_with_their_recorded_identity() {
+    use tbt_monitor::tune::injection::{ALGORITHM, LEGACY_ALGORITHM};
+
+    let c = database();
+    db::add_mode(&c, 1000, 40_000, "dr_injection", "fixture", 254, 5).unwrap();
+    for event in [10_000, 15_000, 20_000] {
+        pulse(&c, event);
+    }
+    capture(&c, 10_254, "10254-1", "accepted");
+    let mut legacy = result(&c, 10_254, 11_000, "live", true, 1);
+    legacy["algorithm"] = json!(LEGACY_ALGORITHM);
+    legacy["injection"]["algorithm"] = json!(LEGACY_ALGORITHM);
+    c.execute("UPDATE publications SET payload=?", [legacy.to_string()])
+        .unwrap();
+    capture(&c, 15_254, "15254-1", "accepted");
+    result(&c, 15_254, 16_000, "live", true, 1);
+    let r = report::build(&c, 10_000, 2, 21_000).unwrap();
+    assert_eq!(r["counts"]["H_usable"], 2);
+    assert_eq!(
+        r["pulses"][0]["plane_delivery"]["H"]["algorithm"],
+        LEGACY_ALGORITHM
+    );
+    assert_eq!(
+        r["pulses"][1]["plane_delivery"]["H"]["algorithm"],
+        ALGORITHM
+    );
+}
+
+#[test]
 fn wrong_inner_identity_or_missing_intensity_never_qualifies_a_plane() {
     for fault in [
         "unpaired",

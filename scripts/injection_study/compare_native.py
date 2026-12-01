@@ -15,6 +15,7 @@ from captures import inventory_records, verified_waveforms
 from drift_method import analyze_plane
 
 WINDOWS = {'early': (1, 129), 'late': (337, 465)}  # zero-based half-open stored samples
+MIN_LATTICE_OVERLAP = {'injection-tune-delta-v1': 0.80, 'injection-tune-delta-v2': 0.60}
 
 
 def stream_identity(stream):
@@ -47,7 +48,7 @@ def native_result(manifest, channels, binary, optics):
     return json.loads(result.stdout)
 
 
-def reference_window(streams, channels, optics, plane, bounds, beam):
+def reference_window(streams, channels, optics, plane, bounds, beam, min_overlap):
     lo, hi = bounds
     members, positions = [], []
     for s in streams:
@@ -80,7 +81,7 @@ def reference_window(streams, channels, optics, plane, bounds, beam):
     if norm > 0 and np.isfinite(norm):
         direct = float(abs(np.vdot(lattice, measured))/norm)
         mirror = float(abs(lattice @ measured)/norm)
-        passed = len(names) >= 20 and spectral['reliable'] and direct >= 0.80 and direct - mirror >= 0.10
+        passed = len(names) >= 20 and spectral['reliable'] and direct >= min_overlap and direct - mirror >= 0.10
         covered = (beam['gate_version'] == 'raw-intensity-fixed-pairs-v1' and beam['passed']
                    and beam['joint_supported_turns'] > 0 and beam['window_start'] is not None
                    and beam['window_end'] is not None and beam['window_start'] <= lo and hi <= beam['window_end'])
@@ -119,11 +120,14 @@ def compare(args):
                 for field, value in [('source_time_ms', ms), ('acquisition_id', f'spill_{ms}'),
                                      ('beam_evidence', 'archive_gate'), ('optics_table_sha256', optics_hash)]:
                     compare_value(native[field], value, f'{ms}/{field}')
+                min_overlap = MIN_LATTICE_OVERLAP[native['algorithm']]
                 compare_value(set(native['planes']), {'H', 'V'}, f'{ms}/planes')
                 for plane, result in native['planes'].items():
                     tunes = []
                     for label, bounds in WINDOWS.items():
-                        ref = reference_window(streams, channels, optics, plane, bounds, manifest['beam_evidence'])
+                        ref = reference_window(
+                            streams, channels, optics, plane, bounds, manifest['beam_evidence'], min_overlap
+                        )
                         for key, value in ref.items():
                             compare_value(result[label][key], value, f'{ms}/{plane}/{label}/{key}')
                         tunes.append(ref['q'])

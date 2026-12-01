@@ -16,8 +16,10 @@ use super::types::{InjectionModes, SpillInput, TraceInput};
 use crate::archive::gate::{BeamEvidence, qualify_periodic_history, qualify_state_history};
 use crate::archive::runtime::{ArchivePolicy, unknown_mode, waveform_mode_interval};
 
-pub const ALGORITHM: &str = "injection-tune-delta-v1";
-pub const EARLY_TUNE_ALGORITHM: &str = "injection-tune-trajectory-v1";
+pub const LEGACY_ALGORITHM: &str = "injection-tune-delta-v1";
+pub const ALGORITHM: &str = "injection-tune-delta-v2";
+pub const LEGACY_EARLY_TUNE_ALGORITHM: &str = "injection-tune-trajectory-v1";
+pub const EARLY_TUNE_ALGORITHM: &str = "injection-tune-trajectory-v2";
 pub const EARLY_TUNE_FIRST_TURN: usize = 2;
 pub const EARLY_TUNE_MAX_TURN: usize = 1000;
 pub const EARLY_TUNE_WINDOW_TURNS: usize = 128;
@@ -32,6 +34,7 @@ pub(super) const REQUIRED_TURNS: usize = LATE_START + LENGTH;
 const MIN_CHANNELS: usize = 20;
 const MIN_DIGITIZERS: usize = 4;
 const MIN_BEAM_FRACTION: f64 = 0.95;
+const MIN_LATTICE_OVERLAP: f64 = 0.60;
 const PLANES: [(&str, (f64, f64)); 2] = [("H", (0.60, 0.70)), ("V", (0.67, 0.75))];
 const ARCHIVE_COVERAGE_GAP: &str = "archive_beam_gate_does_not_cover_window";
 
@@ -646,7 +649,7 @@ fn evaluate(
     if let Some((spatial, mirror)) = spatial_overlap(&members, q) {
         w.spatial_overlap = Some(spatial);
         w.mirror_overlap = Some(mirror);
-        if spatial < 0.80 {
+        if spatial < MIN_LATTICE_OVERLAP {
             w.reasons.push("low_spatial_overlap".into());
         }
         if spatial - mirror < 0.10 {

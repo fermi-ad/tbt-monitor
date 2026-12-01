@@ -28,8 +28,8 @@ processor keeps publishing through query or replay outages.
 
 In BPM Hub, open **Delivery Ring → TUNE → Recent injections**. Choose
 1–200 beam-confirmed injections for this display. The default is 20.
-Use **Range** to choose inclusive stored turns from 2 through 1,000.
-The default is 2–512. Enter one turn for a single-turn orbit.
+The default range is **Turns 2–465**. Use **Custom** to choose inclusive
+stored turns from 2 through 1,000. Enter one turn for a single-turn orbit.
 
 - **By shot** places the oldest shot on the left and the newest on the right.
   Signed ΔQ is the last fit minus the first fit among the 128-turn windows
@@ -46,9 +46,12 @@ The default is 2–512. Enter one turn for a single-turn orbit.
   its recorded beam interval. The display identifies the evidence and shows
   when fewer turns contribute to a mean than requested.
 
-On the main TUNE page, the fixed injection readout uses turns 2–129 and
-338–465 for its published ΔQ. Within Recent injections, entering 2–465
-chooses those same two fit windows.
+The default range uses turns 2–129 and 338–465 as its ΔQ endpoints, the
+same windows as the fixed injection readout on the main TUNE page.
+The current fixed and overlapping fits require lattice overlap of at
+least 0.60. A fit also needs a lead of at least 0.10 over the conjugate
+pattern and must pass the spectral and acquisition-quality checks.
+Earlier measurements used an overlap cutoff of 0.80.
 
 Pause holds the displayed shots for inspection. Live restores the newest
 selected count. On entry and reconnect the client requests the selected
@@ -67,7 +70,7 @@ The recent-injection query returns a compact projection in `result_json`.
 | PVA endpoint | Request fields |
 | --- | --- |
 | `DR:TUNE_CAPTURE_LIST_RPC` | `kind` (`saved` or `archive`), optional `limit` (1–50), `before` cursor or `before_ms` |
-| `DR:TUNE_CAPTURE_LIST_RPC` | `kind: "recent_injections"`, `limit` (1–200), `orbit` (inclusive `{"start":2,"end":512}`, a single stored turn, or `"early"` or `"late"`), optional `known_revision` |
+| `DR:TUNE_CAPTURE_LIST_RPC` | `kind: "recent_injections"`, `limit` (1–200), `orbit` (inclusive `{"start":2,"end":465}`, a legacy turn number 2–465, or `"early"` or `"late"`), optional `known_revision` |
 | `DR:TUNE_CAPTURE_GET_RPC` | Saved capture `id` and `generation` |
 | `DR:TUNE_REPLAY_REQUEST_RPC` | `kind` (`archive` or `saved`), `id`, saved `generation`, optional private `spec` |
 | `DR:TUNE_REPLAY_GET_RPC` | `token` from the replay request |
@@ -80,10 +83,20 @@ exports carry the archive identity and provenance, and report per-turn beam
 fraction as unavailable.
 
 The projection includes each early tune fit's stored window bounds, accepted
-Q or null, and rejection reasons when available. Orbit range replies report
-the number of valid samples contributing to each BPM mean. Stores created
-before the range view can be read immediately. The archive seed service
-reconciles their additional data as it verifies recent receipts again.
+Q or null, and rejection reasons when available. For orbit at a single turn,
+use a range with equal endpoints to select any turn through 1,000. Orbit
+range replies report the number of valid samples contributing to each BPM
+mean.
+
+The shot fields `fixed_tune_algorithm` and `early_tune_algorithm` identify
+the two fit products when available. Their current method IDs are
+`injection-tune-delta-v2` and `injection-tune-trajectory-v2`. The `v1` IDs
+identify the previous overlap cutoff. Tune evidence is available separately
+as `fixed_tune_evidence` and `early_tune_evidence`. Saved publications retain
+the method used when they were measured. Once an archive has been reprocessed,
+the recent query prefers the current method for that shot. Live evidence
+takes precedence within a method. Stores created before the range view remain
+readable while the archive seed service verifies recent receipts again.
 
 ## Deployment
 

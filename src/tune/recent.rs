@@ -120,6 +120,12 @@ pub struct Shot {
     pub orbit_evidence: String,
     pub calibration_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_tune_algorithm: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_tune_evidence: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub early_tune_algorithm: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub early_tune_evidence: Option<&'static str>,
     #[serde(flatten)]
     pub planes: ByPlane<Plane>,
