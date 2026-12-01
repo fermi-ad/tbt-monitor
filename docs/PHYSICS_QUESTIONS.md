@@ -91,3 +91,26 @@ setting before using the runner for a beam study. The fitted mechanism needs
 study-day chromaticities, sextupole strengths, full lattice functions and
 time-referenced injection waveforms. Record their units, timestamps and source
 with the associated setting.
+
+## 2026-12-01 — How repeatable are the tune and orbit from one injection to the next?
+
+Use the same recent beam-confirmed injections for each observable. Keep a
+shot in chronological order if either tune fit fails. Its measured orbit
+can still show what changed around the ring. A later trajectory or repeated
+analysis belongs with its original shot.
+
+Compare the orbit at one stored turn with the mean over turns 2–129 and
+338–465. Each BPM measures a signed beam-centroid position in millimetres.
+The spread of those positions across shots measures centroid repeatability.
+In the first 128 archived beam captures from November 30, calculate the
+sample standard deviation across shots at each BPM with finite early data,
+then take the median across BPMs in each plane. At turn 2 this gives 1.40 mm
+horizontally and 1.42 mm vertically. Averaging over turns 2–129 gives
+0.31 mm and 0.29 mm. These figures use archive-level beam qualification
+and the calibration of 70.9 mm per raw unit recorded for this fleet.
+
+For this cohort the signed tune-change trend should have 128 slots, with
+61 accepted horizontal pairs and 65 accepted vertical pairs. VP204 has no
+finite early orbit in the cohort. Keep its position in the ring order and
+show a gap. Full-spill trajectories require a longer waveform than these
+465-turn validation prefixes contain.

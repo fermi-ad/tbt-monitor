@@ -1,0 +1,406 @@
+use super::*;
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use std::{path::Path, time::Duration};
+
+const FILENAME: &str = "recent-injections/history.sqlite";
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL, revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO meta VALUES(1, lower(hex(randomblob(16))), 0);
+CREATE TABLE IF NOT EXISTS shots(
+ id TEXT PRIMARY KEY, source_ms INTEGER NOT NULL,
+ evidence TEXT, calibration TEXT, layout TEXT, width INTEGER, orbit BLOB,
+ summary TEXT, summary_rank INTEGER NOT NULL DEFAULT 0,
+ generation INTEGER, trajectory TEXT);
+CREATE INDEX IF NOT EXISTS recent_time ON shots(source_ms DESC, id DESC);
+CREATE TABLE IF NOT EXISTS aliases(alias TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES shots ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS positions(id TEXT NOT NULL REFERENCES shots ON DELETE CASCADE, name TEXT NOT NULL, source_key TEXT NOT NULL, entry_id TEXT NOT NULL, PRIMARY KEY(id,name), UNIQUE(name,source_key,entry_id));
+"#;
+
+fn reader(dir: &Path) -> Result<Option<Connection>> {
+    let path = dir.join(FILENAME);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(1200))?;
+    Ok(Some(db))
+}
+
+fn has_schema(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Each writer serializes identity resolution, data change, eviction and revision
+/// in one SQLite transaction. DELETE journaling allows a truly read-only sidecar
+/// to open the DB on a read-only volume without creating -wal or -shm files.
+fn write(dir: &Path, action: impl FnOnce(&Transaction<'_>) -> Result<bool>) -> Result<()> {
+    let path = dir.join(FILENAME);
+    std::fs::create_dir_all(path.parent().expect("database has a directory"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o660)
+            .open(&path)
+        {
+            Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o660))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(4))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_schema(&tx)? {
+        tx.execute_batch(SCHEMA)?;
+    }
+    let changed = action(&tx)?;
+    if changed {
+        tx.execute("UPDATE meta SET revision=revision+1 WHERE singleton=1", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+type Keys = BTreeMap<String, [String; 2]>;
+
+fn position_keys(sources: &[SourceProvenance]) -> Result<Keys> {
+    let mut keys = BTreeMap::new();
+    ensure!(
+        !sources.is_empty() && sources.len() <= 120,
+        "missing or excessive position evidence"
+    );
+    for p in sources.iter().filter(|p| p.sample_count > 0) {
+        ensure!(
+            !p.id.is_empty() && !p.source_key.is_empty() && !p.source_stream_id.is_empty(),
+            "incomplete position evidence"
+        );
+        ensure!(
+            keys.insert(
+                p.id.clone(),
+                [p.source_key.clone(), p.source_stream_id.clone()]
+            )
+            .is_none(),
+            "duplicate position BPM"
+        );
+    }
+    ensure!(!keys.is_empty(), "no observed position evidence");
+    Ok(keys)
+}
+
+fn validate_id(id: &str, ms: u64) -> Result<()> {
+    ensure!(
+        !id.is_empty() && id.len() <= 512 && ms > 0 && ms <= i64::MAX as u64,
+        "invalid acquisition identity"
+    );
+    Ok(())
+}
+
+/// Return a canonical row ID proven by full Redis tuples. Neither the target
+/// millisecond nor an identical tune value is sufficient evidence for a join.
+fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Option<String>> {
+    let mut candidates = BTreeSet::<String>::new();
+    if let Some(prev) = tx
+        .query_row("SELECT id FROM aliases WHERE alias=?", [id], |r| r.get(0))
+        .optional()?
+    {
+        candidates.insert(prev);
+    }
+    let encoded = serde_json::to_string(keys)?;
+    let mut find = tx.prepare_cached(
+        "SELECT DISTINCT p.id FROM json_each(?1) e JOIN positions p
+         ON p.name=e.key AND p.source_key=json_extract(e.value,'$[0]') AND p.entry_id=json_extract(e.value,'$[1]')")?;
+    for candidate in find.query_map([&encoded], |r| r.get(0))? {
+        candidates.insert(candidate?);
+    }
+    ensure!(
+        candidates.len() <= 1,
+        "ambiguous position evidence for {id}"
+    );
+    let canonical = match candidates.pop_first() {
+        Some(canonical) => {
+            let (overlap, conflicts): (i64, i64) = tx.query_row(
+                "SELECT count(*),
+                        coalesce(sum(p.source_key != json_extract(e.value, '$[0]')
+                                  OR p.entry_id != json_extract(e.value, '$[1]')), 0)
+                 FROM json_each(?1) e JOIN positions p ON p.name=e.key AND p.id=?2",
+                params![encoded, canonical],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            ensure!(
+                overlap > 0 && conflicts == 0,
+                "conflicting acquisition position evidence for {id}"
+            );
+            canonical
+        }
+        None => {
+            let oldest: Option<(u64, String)> = tx
+                .query_row(
+                    "SELECT source_ms,id FROM shots WHERE evidence IS NOT NULL
+                 ORDER BY source_ms DESC,id DESC LIMIT 1 OFFSET ?",
+                    [CAPACITY - 1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if oldest
+                .as_ref()
+                .is_some_and(|(time, name)| (ms, id) <= (*time, name.as_str()))
+            {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO shots(id,source_ms) VALUES(?,?)",
+                params![id, ms],
+            )?;
+            id.to_owned()
+        }
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO aliases VALUES(?,?)",
+        params![id, canonical],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO positions(id,name,source_key,entry_id)
+         SELECT ?2,e.key,json_extract(e.value,'$[0]'),json_extract(e.value,'$[1]') FROM json_each(?1) e",
+         params![encoded,canonical])?;
+    Ok(Some(canonical))
+}
+
+fn trim(tx: &Transaction<'_>, beam: bool) -> Result<()> {
+    let sql = if beam {
+        "DELETE FROM shots WHERE id IN (SELECT id FROM shots WHERE evidence IS NOT NULL ORDER BY source_ms DESC,id DESC LIMIT -1 OFFSET ?)"
+    } else {
+        "DELETE FROM shots WHERE id IN (SELECT id FROM shots WHERE evidence IS NULL ORDER BY source_ms DESC,id DESC LIMIT -1 OFFSET ?)"
+    };
+    tx.execute(sql, [CAPACITY])?;
+    Ok(())
+}
+
+pub fn upsert_shot(dir: &Path, shot: &BeamShot) -> Result<()> {
+    validate_id(&shot.id, shot.source_time_ms)?;
+    let keys = position_keys(&shot.sources)?;
+    let rank = match shot.orbit_evidence.as_str() {
+        "archive_gate" => 1,
+        "live_paired_intensity" => 2,
+        _ => bail!("unrecognized recent orbit beam evidence"),
+    };
+    let (width, orbit) = encode_orbit(shot)?;
+    let layout = serde_json::to_string(&shot.bpms)?;
+    let summary = shot
+        .injection
+        .as_ref()
+        .map(|p| {
+            ensure!(
+                p.acquisition_id == shot.id && p.source_time_ms == shot.source_time_ms,
+                "injection and orbit identities differ"
+            );
+            Ok::<_, anyhow::Error>(serde_json::to_string(&short_tunes(p))?)
+        })
+        .transpose()?;
+    write(dir, |tx| {
+        let Some(id) = associate(tx, &shot.id, shot.source_time_ms, &keys)? else {
+            return Ok(false);
+        };
+        let orbit_changed = tx.execute(
+            "UPDATE shots SET evidence=?2,calibration=?3,layout=?4,width=?5,orbit=?6
+             WHERE id=?1
+             AND (evidence IS NULL OR (calibration IS NULL AND ?3 IS NOT NULL)
+                  OR ((calibration IS NULL)=(?3 IS NULL)
+                      AND (?2='live_paired_intensity' OR evidence='archive_gate')))
+             AND (evidence IS NOT ?2 OR calibration IS NOT ?3 OR layout IS NOT ?4 OR orbit IS NOT ?6)",
+            params![id, shot.orbit_evidence, shot.calibration_sha256, layout, width, orbit],
+        )?;
+        let mut tune_changed = 0;
+        if let Some(summary) = summary {
+            tune_changed = tx.execute(
+                "UPDATE shots SET summary=?2,summary_rank=?3
+                 WHERE id=?1 AND summary_rank<=?3 AND (summary IS NOT ?2 OR summary_rank!=?3)",
+                params![id, summary, rank],
+            )?;
+        }
+        trim(tx, true)?;
+        Ok(orbit_changed + tune_changed > 0)
+    })
+}
+
+/// Purely numerical completions cannot confirm an injection. Unmatched
+/// completions wait in their own bounded set and do not occupy display slots.
+pub fn update_trajectory(dir: &Path, result: &TuneResult) -> Result<()> {
+    if result.synthetic
+        || !matches!(
+            result.result_kind.as_str(),
+            "live" | "reanalysis" | "source_refresh" | "restored"
+        )
+    {
+        return Ok(());
+    }
+    validate_id(&result.acquisition_id, result.source_time_ms)?;
+    let keys = position_keys(&result.sources)?;
+    let trajectory = serde_json::to_string(&projected_trajectories(result))?;
+    write(dir, |tx| {
+        let Some(id) = associate(tx, &result.acquisition_id, result.source_time_ms, &keys)? else {
+            return Ok(false);
+        };
+        let changed = tx.execute(
+            "UPDATE shots SET generation=?2,trajectory=?3
+             WHERE id=?1 AND (generation IS NULL OR generation<?2)",
+            params![id, result.generation, trajectory],
+        )?;
+        if changed > 0
+            && let Some(inj) = result.injection.as_ref().filter(|v| {
+                v.acquisition_id == result.acquisition_id
+                    && v.source_time_ms == result.source_time_ms
+                    && v.beam_evidence == "paired_live_intensity"
+            })
+        {
+            tx.execute(
+                "UPDATE shots SET summary=?2,summary_rank=2 WHERE id=?1",
+                params![id, serde_json::to_string(&short_tunes(inj))?],
+            )?;
+        }
+        trim(tx, false)?;
+        let visible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shots WHERE id=? AND evidence IS NOT NULL)",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(changed > 0 && visible)
+    })
+}
+
+pub fn contains_shot(dir: &Path, id: &str) -> Result<bool> {
+    let Some(db) = reader(dir)? else {
+        return Ok(false);
+    };
+    if !has_schema(&db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM aliases a JOIN shots s ON s.id=a.id
+                       WHERE a.alias=? AND s.evidence IS NOT NULL)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+fn empty_page(limit: usize, index: usize, known: Option<&str>) -> Read {
+    let revision = format!("empty:{limit}:{index}");
+    if known == Some(&revision) {
+        return Read::Unchanged(revision);
+    }
+    Read::Page(Page {
+        revision,
+        bpms: [("H".into(), vec![]), ("V".into(), vec![])].into(),
+        shots: vec![],
+    })
+}
+
+pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) -> Result<Read> {
+    ensure!(
+        (1..=CAPACITY).contains(&limit),
+        "limit must be 1 through 200"
+    );
+    let index = orbit.index()?;
+    let Some(mut db) = reader(dir)? else {
+        return Ok(empty_page(limit, index, known));
+    };
+    let tx = db.transaction()?;
+    if !has_schema(&tx)? {
+        return Ok(empty_page(limit, index, known));
+    }
+    let (epoch, count): (String, u64) = tx.query_row(
+        "SELECT epoch,revision FROM meta WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let revision = format!("{epoch}:{count}:{limit}:{index}");
+    if known == Some(&revision) {
+        return Ok(Read::Unchanged(revision));
+    }
+    let mut stmt = tx.prepare(
+        "SELECT id,source_ms,evidence,calibration,layout,summary,trajectory,
+                substr(orbit,1+?1*width*4,width*4)
+         FROM shots WHERE evidence IS NOT NULL ORDER BY source_ms DESC,id DESC LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![index, limit])?;
+    let mut layouts: Vec<Layout> = Vec::new();
+    let mut bpms: Layout = [("H".into(), vec![]), ("V".into(), vec![])].into();
+    let mut shots = Vec::new();
+    while let Some(row) = rows.next()? {
+        let layout: Layout = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+        let mut tunes: ByPlane<ShortTune> =
+            serde_json::from_str(row.get_ref(5)?.as_str_or_null()?.unwrap_or("{}"))?;
+        let mut trajectories: ByPlane<Trajectory> =
+            serde_json::from_str(row.get_ref(6)?.as_str_or_null()?.unwrap_or("{}"))?;
+        let bytes = row.get_ref(7)?.as_blob()?;
+        let mut values = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        let mut planes = ByPlane::new();
+        for name in ["H", "V"] {
+            let ids = layout.get(name).context("invalid recent history layout")?;
+            let dest = bpms.get_mut(name).unwrap();
+            for id in ids {
+                if !dest.contains(id) {
+                    dest.push(id.clone())
+                }
+            }
+            let traj = trajectories.remove(name).unwrap_or_default();
+            let orbit: Vec<_> = values
+                .by_ref()
+                .take(ids.len())
+                .map(|v| v.is_finite().then_some(v))
+                .collect();
+            ensure!(orbit.len() == ids.len(), "incomplete orbit slice");
+            planes.insert(
+                name.into(),
+                Plane {
+                    tune: tunes.remove(name).unwrap_or_default(),
+                    trajectory: traj.points,
+                    original_trajectory_points: traj.original,
+                    orbit,
+                },
+            );
+        }
+        shots.push(Shot {
+            id: row.get(0)?,
+            source_time_ms: row.get(1)?,
+            orbit_evidence: row.get(2)?,
+            calibration_sha256: row.get(3)?,
+            planes,
+        });
+        layouts.push(layout);
+    }
+    // The latest named layout supplies the order. Remap older layouts by BPM
+    // identity when inventory has changed, preserving missing slots as gaps.
+    for (shot, layout) in shots.iter_mut().zip(layouts) {
+        for (plane, data) in &mut shot.planes {
+            if bpms[plane] != layout[plane] {
+                let values: BTreeMap<_, _> = layout[plane]
+                    .iter()
+                    .zip(data.orbit.iter().copied())
+                    .collect();
+                data.orbit = bpms[plane]
+                    .iter()
+                    .map(|id| values.get(id).copied().flatten())
+                    .collect();
+            }
+        }
+    }
+    shots.reverse();
+    Ok(Read::Page(Page {
+        revision,
+        bpms,
+        shots,
+    }))
+}

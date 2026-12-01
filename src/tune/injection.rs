@@ -177,8 +177,11 @@ pub fn measure_archive(input: &SpillInput, evidence: &BeamEvidence) -> Injection
 /// Preserve acquisition or transport failures even if some samples were present.
 /// Recheck positive claims against the retained samples and waveform interval so
 /// standalone raw inputs go through the same gates as the live reader.
-fn checked_modes(input: &SpillInput, recorded: &InjectionModes) -> InjectionModes {
-    let policy = ArchivePolicy::default();
+pub(super) fn checked_modes(
+    input: &SpillInput,
+    recorded: &InjectionModes,
+    policy: &ArchivePolicy,
+) -> InjectionModes {
     let mut modes = recorded.clone();
     let start = modes.interval_start_ms;
     let end = modes.interval_end_ms;
@@ -198,7 +201,7 @@ fn checked_modes(input: &SpillInput, recorded: &InjectionModes) -> InjectionMode
             high = high.max(ms);
             max_samples = max_samples.max(trace.samples.len());
         }
-        let required = waveform_mode_interval(low, high, max_samples, &policy);
+        let required = waveform_mode_interval(low, high, max_samples, policy);
         if start > required.0 || end < required.1 {
             modes.global = unknown_mode("mode_interval_does_not_cover_acquisition");
         }
@@ -221,7 +224,7 @@ fn measure_with(
     optics: Result<&Optics, &str>,
 ) -> InjectionResult {
     let mode_evidence = match evidence {
-        Evidence::Live(Some(modes)) => Some(checked_modes(input, modes)),
+        Evidence::Live(Some(modes)) => Some(checked_modes(input, modes, &ArchivePolicy::default())),
         Evidence::Live(None) => None,
         Evidence::Archive(_) => input.injection_modes.clone(),
     };

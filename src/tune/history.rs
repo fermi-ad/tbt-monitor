@@ -796,6 +796,7 @@ impl Writer {
             Err(error) => Some(Err(error)),
         };
         let (sender, receiver) = mpsc::sync_channel::<Arc<TuneResult>>(2);
+        let state_dir = state_dir.to_owned();
         thread::Builder::new()
             .name("tune-history".into())
             .spawn(move || {
@@ -807,6 +808,11 @@ impl Writer {
                     }
                 }
                 for result in receiver {
+                    // A generation updates one beam-confirmed shot. This writer
+                    // already runs off the acquisition and controls threads.
+                    if let Err(error) = super::recent::update_trajectory(&state_dir, &result) {
+                        eprintln!("Recent injection trajectory unavailable: {error:#}");
+                    }
                     // Do not accumulate more orphan files after an index/cleanup
                     // failure. Reconcile first, or leave history explicitly degraded.
                     if needs_recovery {

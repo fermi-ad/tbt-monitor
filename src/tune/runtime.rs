@@ -724,6 +724,7 @@ fn acquisition_loop(
     config: SourceConfig,
     mailbox: Arc<Mutex<SourceMailbox>>,
     fast: FastFeed,
+    recent: Option<super::recent_feed::RecentFeed>,
     modes: Arc<super::injection_modes::ModeReader>,
     mut previous: Option<Arc<MeasuredInput>>,
 ) {
@@ -913,6 +914,9 @@ fn acquisition_loop(
                         .as_ref()
                         .is_some_and(|prior| prior.acquisition_id == input.acquisition_id);
                     fast.submit(Arc::clone(&input), refresh);
+                    if let Some(recent) = &recent {
+                        recent.offer(&input);
+                    }
                 }
                 previous = Some(Arc::clone(&input));
                 if slot.newest.replace(input).is_some() {
@@ -1256,7 +1260,13 @@ pub fn serve(options: ServeOptions) -> Result<()> {
     let fast = FastFeed::start(options.redis_url.clone(), config.sources.clone())?;
     let modes = Arc::new(super::injection_modes::ModeReader::new(&config)?);
     let restored = latest_input.clone();
-    thread::spawn(move || acquisition_loop(config, source_mailbox, fast, modes, restored));
+    let recent = super::recent_feed::RecentFeed::start(options.state_dir.clone(), &config)
+        .map_err(|error| eprintln!("Recent injection history ingestion unavailable: {error:#}"))
+        .ok();
+    if let (Some(input), Some(recent)) = (&restored, &recent) {
+        recent.offer(input);
+    }
+    thread::spawn(move || acquisition_loop(config, source_mailbox, fast, recent, modes, restored));
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Job>(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<Completed>(1);
     let persisted_input_path = latest_input_path.clone();

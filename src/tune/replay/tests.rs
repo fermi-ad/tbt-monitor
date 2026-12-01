@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 const TARGET: u64 = 1_794_594_000_000;
 
-fn archive_fixture(turns: usize, partial: bool) -> (Value, Vec<Payload>) {
+pub(super) fn archive_fixture(turns: usize, partial: bool) -> (Value, Vec<Payload>) {
     let mut inventory = Vec::new();
     let mut streams = Vec::new();
     let mut payloads = Vec::new();
@@ -453,6 +453,7 @@ fn early_injection_windows_retain_stored_indices_after_a_nonfinite_first_sample(
     .unwrap();
     let row = PositionStream {
         source_id: "HP101".into(),
+        source_endpoint: None,
         stream_key: "HP101:P".into(),
         bpm_ip: "node".into(),
         stream_id: "123-4".into(),

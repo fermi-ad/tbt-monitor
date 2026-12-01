@@ -79,14 +79,22 @@ impl MeasuredInput {
         &self.input
     }
 
+    pub(super) fn live_source(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    pub(super) fn modes(&self) -> Option<&super::InjectionModes> {
+        match &self.reader {
+            Some(reader) => Some(self.modes.get_or_init(|| reader.read(&self.input))),
+            None => self.input.injection_modes.as_ref(),
+        }
+    }
+
     pub(super) fn injection(&self) -> Option<&InjectionResult> {
         self.injection
             .get_or_init(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.reader {
-                    Some(reader) => {
-                        let proof = self.modes.get_or_init(|| reader.read(&self.input));
-                        injection::measure_qualified(&self.input, proof)
-                    }
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.modes() {
+                    Some(proof) => injection::measure_qualified(&self.input, proof),
                     None => injection::measure(&self.input),
                 }))
                 .map_err(|_| {
