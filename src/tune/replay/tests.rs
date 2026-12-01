@@ -66,6 +66,15 @@ fn archive_fixture(turns: usize, partial: bool) -> (Value, Vec<Payload>) {
         streams.push(stream);
         payloads.push(Payload { path, bytes });
     }
+    let modes: BTreeMap<_, _> = streams
+        .iter()
+        .map(|row| {
+            (
+                row["digitizer"].as_str().unwrap().to_owned(),
+                json!({"qualified": true}),
+            )
+        })
+        .collect();
     let supported = ["HP101", "VP103", "HP121", "VP123", "HP141", "VP143"];
     (
         json!({
@@ -78,6 +87,7 @@ fn archive_fixture(turns: usize, partial: bool) -> (Value, Vec<Payload>) {
             "captured_streams": streams.len(),
             "stream_inventory": inventory,
             "streams": streams,
+            "mode_evidence": {"qualified": true, "digitizers": modes},
             "beam_evidence": {
                 "passed": true,
                 "gate_version": "raw-intensity-fixed-pairs-v1",
@@ -160,6 +170,17 @@ fn verified_30k_best_n_and_50k_partial_static_replay() {
         assert!(!result.tune.effective_spec.quality.require_intensity);
         assert_eq!(result.tune.configuration_revision, 11);
         assert_eq!(result.tune.source_time_ms, TARGET);
+        let injection = result.tune.injection.as_ref().unwrap();
+        assert_eq!(injection.acquisition_id, result.tune.acquisition_id);
+        assert_eq!(injection.source_time_ms, TARGET);
+        assert_eq!(injection.beam_evidence, "archive_gate");
+        // The fixture's recorded beam begins at 512, after both windows.
+        assert!(
+            injection
+                .planes
+                .values()
+                .all(|p| p.state != "valid" && p.delta_q.is_none())
+        );
         assert_eq!(serialized["archive"]["beam_start_turn"], 512);
         assert_eq!(serialized["archive"]["beam_end_turn"], 1024);
         assert_eq!(
@@ -413,4 +434,35 @@ fn supervisor_kills_and_reaps_child_at_the_shared_deadline() {
     let deadline = Instant::now() + Duration::from_millis(10);
     assert!(wait_child(&mut child, deadline).is_err());
     assert!(child.try_wait().unwrap().is_some());
+}
+
+#[test]
+fn early_injection_windows_retain_stored_indices_after_a_nonfinite_first_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("p.bin");
+    let mut values = vec![2.0_f32; 1024];
+    values[0] = f32::NAN;
+    values[injection::REQUIRED_TURNS - 1] = 7.0;
+    std::fs::write(
+        &data,
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let row = PositionStream {
+        source_id: "HP101".into(),
+        stream_key: "HP101:P".into(),
+        bpm_ip: "node".into(),
+        stream_id: "123-4".into(),
+        digitizer: "d".into(),
+        plane: "H".into(),
+        payload_file: data,
+        sample_count: values.len(),
+    };
+    let prefix = read_position(dir.path(), &row).unwrap();
+    assert_eq!(prefix.len(), injection::REQUIRED_TURNS);
+    assert!(prefix[0].is_nan());
+    assert_eq!(prefix[injection::REQUIRED_TURNS - 1], 7.0);
 }

@@ -1,5 +1,7 @@
 pub mod analysis;
 pub mod history;
+pub mod injection;
+mod injection_output;
 mod redis_io;
 pub mod replay;
 #[cfg(feature = "tune-history-rpc")]

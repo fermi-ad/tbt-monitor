@@ -117,9 +117,13 @@ pub struct Publisher {
 
 impl Publisher {
     pub fn connect(url: &str) -> Result<Self> {
+        Self::connect_for(url, &OUTPUT_KEYS)
+    }
+
+    pub fn connect_for(url: &str, keys: &[&str]) -> Result<Self> {
         let mut conn = connect(url, Duration::from_millis(500))?;
         let mut last_id = (0, 0);
-        for suffix in OUTPUT_KEYS {
+        for suffix in keys {
             if let Some((id, _)) = latest(&mut conn, &format!("{PREFIX}{suffix}"))? {
                 last_id = last_id.max(stream_id(&id)?);
             }
@@ -151,9 +155,11 @@ impl Publisher {
         }
         command.arg(&id);
         for (suffix, bytes) in values {
-            command
-                .arg(bytes)
-                .arg(if *suffix == "RESULT_R" { 4 } else { 16 });
+            command.arg(bytes).arg(match *suffix {
+                "RESULT_R" => 4,
+                "INJ:RESULT_R" => 512,
+                _ => 16,
+            });
         }
         command
             .query::<i64>(&mut self.conn)

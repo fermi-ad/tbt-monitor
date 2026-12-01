@@ -330,6 +330,7 @@ mod tests {
             processing_ms: 1,
             superseded_acquisitions: 0,
             effective_spec: MeasurementSpec::default(),
+            injection: None,
             sources: vec![SourceProvenance {
                 id: "HP101".into(),
                 source_key: "{BPM}:HP101:POSITION_RAW_R".into(),

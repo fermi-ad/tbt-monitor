@@ -6,6 +6,19 @@ volume. The newest 96 accepted beam captures share 192 MiB and the newest
 Reanalysis updates a spill's entry in the saved list. An operator can keep
 an already-selected publication open after it expires from the list.
 
+Newly processed captures also carry the fixed-window injection measurement
+for that acquisition when available. A saved record retains the result and
+optics identity used for its calculation. Older saved records can lack this
+field. Replaying an archive uses its verified beam-gate evidence and the
+configured, checksummed optics table. The replay retains the stored acquisition
+time. The beam gate and the per-member intensity checks on live data provide
+different evidence, identified in the result.
+
+The independent injection publication carries the first available result
+from turns 2–129 and 338–465. It can arrive while the long trajectory is still
+running. Clients pair the two by acquisition identity. A held capture uses
+its own saved injection measurement. See the [physics-question log](PHYSICS_QUESTIONS.md)
+for window, quality and timing conventions.
 The query sidecar reads the TUNE state volume and the archive catalog. Both
 mounts are read-only. Its archived input is one verified position bundle per
 job. The replay process runs in its own CPU and memory limits, and the live

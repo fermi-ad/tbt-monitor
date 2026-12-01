@@ -178,6 +178,13 @@ fn metadata_from_json(json: &str) -> Result<(CaptureMeta, bool)> {
         !result.sources.is_empty(),
         "result has no source provenance"
     );
+    if let Some(injection) = &result.injection {
+        ensure!(
+            injection.acquisition_id == result.acquisition_id
+                && injection.source_time_ms == result.source_time_ms,
+            "injection measurement differs from the saved acquisition"
+        );
+    }
     let mut sources = HashSet::new();
     for source in &result.sources {
         ensure!(
@@ -709,8 +716,13 @@ impl Store {
                 "acquisition ID source time changed"
             );
             if prior.metadata.generation == metadata.generation {
+                // latest-result.json adds a newline after writing exactly the
+                // compact JSON stored by the live history writer.
+                let matches_retained_file = json
+                    .strip_suffix('\n')
+                    .is_some_and(|body| digest(body.as_bytes()) == prior.sha256);
                 ensure!(
-                    prior.sha256 == sha256,
+                    prior.sha256 == sha256 || matches_retained_file,
                     "conflicting result for the same acquisition generation"
                 );
                 return Ok(());
@@ -850,6 +862,7 @@ mod tests {
             processing_ms: 20,
             superseded_acquisitions: 0,
             effective_spec: MeasurementSpec::default(),
+            injection: None,
             sources: vec![SourceProvenance {
                 id: "HP101".into(),
                 source_key: "HP101:P".into(),
@@ -978,6 +991,8 @@ mod tests {
         assert!(!latest.metadata.accepted_h);
         assert_eq!(pinned.json, raw); // No server-side selection or pin is shared.
         insert(&mut store, original); // An older completion cannot overwrite it.
+        assert_eq!(get(dir.path(), "beam", 2).unwrap().json, latest.json);
+        store.insert(format!("{}\n", latest.json)).unwrap();
         assert_eq!(get(dir.path(), "beam", 2).unwrap().json, latest.json);
         let mut conflict = result("beam", 100, 2, true);
         assert!(store.insert(encode(&conflict).unwrap()).is_err());

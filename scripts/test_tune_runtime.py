@@ -73,6 +73,30 @@ def main():
             identity = f"{plane}P{101 + i}"
             sources.append(dict(id=identity, plane=plane, digitizer=f"d{i}", ring_order=i * 250, host="127.0.0.1", port=16391, db=0, position_key=f"{identity}:P", intensity_key=f"{identity}:I", beam_threshold=100))
         (root / "sources.json").write_text(json.dumps(dict(version=1, sources=sources, max_settle_ms=350, test_mode=dict(host="127.0.0.1", port=16391, db=0, key="TEST_MODE_R"))))
+        def fast_result(kind=None, source_ms=None):
+            row = output.latest("{DR:TUNE}:INJ:RESULT_R")
+            if not row:
+                return None
+            body = json.loads(row[1])
+            if kind is not None and body["result_kind"] != kind:
+                return None
+            if source_ms is not None and body["source_time_ms"] != source_ms:
+                return None
+            return body
+
+        def native(leaf, wire_format):
+            return struct.unpack(wire_format, output.latest("{DR:TUNE}:INJ:" + leaf)[1])[0]
+
+        process = start_processor()
+        initial = wait(lambda: fast_result("unavailable", 0), "initial injection status")
+        assert initial["injection"] is None and initial["sources"] == []
+        for plane in ("H", "V"):
+            assert math.isnan(native(plane + ":DQ_R", "<d"))
+            assert native(plane + ":VALID_R", "<I") == 0
+            assert native(plane + ":SUPPORT_R", "<I") == 0
+        assert native("SOURCE_MS_R", "<Q") == 0
+        assert native("PUBLISHED_MS_R", "<Q") == initial["published_at_ms"]
+
         raw.cmd("XADD", "TEST_MODE_R", "*", "_", struct.pack("<I", 1))
         stamp = int(time.time() * 1000)
         for i, source in enumerate(sources):
@@ -85,7 +109,14 @@ def main():
         while int(time.time() * 1000) <= stamp + 2: time.sleep(.001)
         raw.cmd("XADD", "TEST_MODE_R", "*", "_", struct.pack("<I", 0))
         raw_snapshot = raw.snapshot()
-        process = start_processor()
+        fast = wait(lambda: fast_result("live", stamp), "synthetic injection result")
+        assert fast["algorithm"] == "injection-tune-delta-v1"
+        assert fast["synthetic"] and fast["processed_at_ms"] >= fast["captured_at_ms"]
+        assert fast["published_at_ms"] >= fast["processed_at_ms"]
+        assert fast["stale_after_ms"] == 30000
+        assert {entry["source_stream_id"] for entry in fast["sources"]} == {f"{stamp}-1"}
+        assert {entry["source_endpoint"] for entry in fast["sources"]} == {"redis://127.0.0.1:16391/0"}
+        assert {entry["intensity_key"] for entry in fast["sources"]} == {s["intensity_key"] for s in sources}
         wait(lambda: output.latest("{DR:TUNE}:HEARTBEAT_R"), "heartbeat")
         startup_receipt = json.loads(output.latest("{DR:TUNE}:SPEC_STATUS_R")[1])
         assert startup_receipt["request_id"] == "startup" and startup_receipt["accepted"] and startup_receipt["revision"] == 0
@@ -98,6 +129,8 @@ def main():
         wait(lambda: output.latest("{DR:TUNE}:HEARTBEAT_R"), "reconnected heartbeat")
         for suffix in ["SPEC_R", "SPEC_STATUS_R", "SCHEMA_R", "DEFAULT_SPEC_R", "RESULT_R", "HEARTBEAT_R", "SOURCE_AGE_MS_R", "STATE_R", "H:Q_R", "V:Q_R", "H:STATUS_R", "V:STATUS_R"]:
             assert output.latest("{DR:TUNE}:" + suffix), suffix
+        recovered_fast = wait(lambda: fast_result("live", stamp), "injection recovery after derived Redis restart")
+        assert recovered_fast == fast
         spec = json.loads(subprocess.check_output([str(binary), "defaults"]))
         for plane in ["H", "V"]: spec["planes"][plane]["n"] = 2
         for name in ["selection", "trajectory"]:
@@ -115,6 +148,10 @@ def main():
         request("accept-1", 0, spec)
         result = wait(lambda: result_revision(1), "result revision1")
         assert result["source_time_ms"] == stamp and result["synthetic"] is True
+        assert result["injection"] == fast["injection"]
+        assert result["acquisition_id"] == fast["acquisition_id"]
+        assert native("H:VALID_R", "<I") == 0 and math.isnan(native("H:DQ_R", "<d"))
+        assert native("V:VALID_R", "<I") == 0 and math.isnan(native("V:DQ_R", "<d"))
         assert all(result["planes"][plane]["state"] == "valid" for plane in ["H", "V"]), result["planes"]
         assert struct.unpack("<d", output.latest("{DR:TUNE}:H:Q_R")[1])[0] > .6
         assert json.loads(output.latest("{DR:TUNE}:DEFAULT_SPEC_R")[1])["schema_version"] == 1
@@ -136,10 +173,18 @@ def main():
         assert struct.unpack("<I", output.latest("{DR:TUNE}:H:STATUS_R")[1])[0] == 5
         assert raw.snapshot() == raw_snapshot, "processor changed a raw Redis key or payload"
         # Byte-identical data with a new source ID must create a new generation.
+        assert fast_result() == fast, "full reanalysis republished the injection result"
+        # Keep long-result publication blocked until the independent product arrives.
+        previous_full_id = output.latest("{DR:TUNE}:RESULT_R")[0]
+        output.cmd("SET", "{DR:TUNE}:H:Q_R", "wrong-type")
         next_stamp = int(time.time() * 1000)
         for source in sources:
             for key in [source["position_key"], source["intensity_key"]]:
                 raw.cmd("XADD", key, f"{next_stamp}-1", "_", raw.latest(key)[1])
+        next_fast = wait(lambda: fast_result("live", next_stamp), "injection while full publisher is blocked")
+        assert not next_fast["synthetic"] and next_fast["acquisition_id"] != fast["acquisition_id"]
+        assert output.latest("{DR:TUNE}:RESULT_R")[0] == previous_full_id
+        output.cmd("DEL", "{DR:TUNE}:H:Q_R")
         identical = wait(lambda: (lambda value: value if value and value["source_time_ms"] == next_stamp else False)(result_revision(2)), "identical samples with new source ID")
         assert identical["acquisition_id"] != second["acquisition_id"] and identical["generation"] > second["generation"]
         assert identical["planes"]["H"]["candidate_q"] == second["planes"]["H"]["candidate_q"]
@@ -157,12 +202,18 @@ def main():
         raw.cmd("XADD", sources[0]["intensity_key"], f"{late_stamp}-1", "_", raw.latest(sources[0]["intensity_key"])[1])
         refreshed = wait(lambda: (lambda value: value if value and value["acquisition_id"] == partial["acquisition_id"] and value["generation"] > partial["generation"] else False)(result_revision(2)), "late exact intensity refresh")
         assert refreshed["source_time_ms"] == late_stamp and refreshed["result_kind"] == "source_refresh"
+        fast_refresh = wait(lambda: fast_result("source_refresh", late_stamp), "same source injection refresh")
+        assert fast_refresh["acquisition_id"] == refreshed["acquisition_id"]
+        assert fast_refresh["injection"] == refreshed["injection"]
+        assert all(row["intensity_stream_id"] == row["source_stream_id"] for row in fast_refresh["sources"])
         assert refreshed["planes"]["H"]["q"] is not None
         raw_snapshot = raw.snapshot()
         stamp = late_stamp
         process.terminate(); process.wait(timeout=5)
         process = start_processor()
         restored = wait(lambda: (lambda value: value if value and value["generation"] > refreshed["generation"] and value["result_kind"] == "restored" else False)(result_revision(2)), "restored result")
+        wait(lambda: fast_result("unavailable", 0), "restart suppresses retained input on live injection outputs")
+        assert native("H:VALID_R", "<I") == 0
         assert restored["source_time_ms"] == stamp and restored["acquisition_id"] == refreshed["acquisition_id"]
         subprocess.run([str(binary), "healthcheck", "--state-dir", str(root / "state")], check=True)
         assert output.cmd("XLEN", "{DR:TUNE}:RESULT_R") <= 4
@@ -201,6 +252,13 @@ def main():
         report["checks"] += ["failed generations survive restart"]
         report["checks"] += ["all 12 PV streams initialized before any put"]
         report["checks"] += ["derived Redis restart restores all 12 PV streams before any put"]
+        report["checks"] += ["all nine injection streams initialized", "synthetic injection suppressed",
+                             "injection/source IDs and published time survive Redis reconnect",
+                             "fast acquisition publishes with full publisher blocked",
+                             "slow settings and restart do not publish retained beam as live",
+                             "injection saved result matches the fast source refresh"]
+        assert "conflicting result for the same acquisition generation" not in (root / "stderr.log").read_text()
+        report["checks"] += ["retained history identity and original bytes survive restart"]
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
     finally:

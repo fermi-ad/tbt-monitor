@@ -13,11 +13,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::archive::gate::BeamEvidence;
 use crate::archive::storage::{ArchiveRecord, Catalog, export_archive};
 
 use super::{
     AcceptedSpec, EnsembleMode, MeasurementSpec, SourceProvenance, SpillInput, TraceInput,
-    TuneResult, analysis, redis_io::now_ms,
+    TuneResult, analysis, injection, redis_io::now_ms,
 };
 
 const ANALYSIS_VERSION: &str = "paper-best-n-v1";
@@ -465,6 +466,7 @@ fn job_key(
             &archive.sha256,
             settings,
             ANALYSIS_VERSION,
+            injection::ALGORITHM,
             software_version(),
             recorded,
         ),
@@ -760,7 +762,9 @@ struct PositionManifest {
     target_ms: u64,
     streams: Vec<PositionStream>,
     stream_inventory: Vec<PositionSource>,
-    beam_evidence: ArchiveBeam,
+    beam_evidence: serde_json::Value,
+    #[serde(default)]
+    mode_evidence: serde_json::Value,
     capture_diagnostics: ArchiveDiagnostics,
 }
 
@@ -815,6 +819,21 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
             && manifest.capture_diagnostics.status == job.archive.capture_status,
         "archive manifest disagrees with the verified catalog"
     );
+    let gate_bounds: ArchiveBeam = serde_json::from_value(manifest.beam_evidence.clone())?;
+    let mut evidence = manifest.beam_evidence;
+    // Early catalog entries omit the redundant free-text reason. All numerical
+    // proof fields still have to deserialize and pass archive verification.
+    if let Some(fields) = evidence.as_object_mut() {
+        fields
+            .entry("reason")
+            .or_insert_with(|| serde_json::Value::String(String::new()));
+    }
+    let archive_gate = serde_json::from_value::<BeamEvidence>(evidence).ok();
+    let qualified_mode = manifest.mode_evidence["qualified"].as_bool() == Some(true)
+        && manifest.streams.iter().all(|row| {
+            manifest.mode_evidence["digitizers"][&row.digitizer]["qualified"].as_bool()
+                == Some(true)
+        });
     if let Some(sources) = &job.recorded_sources {
         verify_recorded_sources(sources, &manifest.streams)?;
     }
@@ -839,8 +858,12 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
         })
         .collect();
     for row in manifest.streams {
-        let samples = finite_prefix(&bundle, &row)?;
-        usable_turns_by_source.insert(row.source_id.clone(), samples.len());
+        let samples = read_position(&bundle, &row)?;
+        let usable = samples
+            .iter()
+            .position(|x| !x.is_finite())
+            .unwrap_or(samples.len());
+        usable_turns_by_source.insert(row.source_id.clone(), usable);
         sources.push(SourceProvenance {
             id: row.source_id.clone(),
             source_key: row.stream_key.clone(),
@@ -849,12 +872,6 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
             sample_count: row.sample_count,
             intensity_sample_count: None,
         });
-        if samples.is_empty() {
-            input
-                .warnings
-                .push(format!("{} has no usable position prefix", row.source_id));
-            continue;
-        }
         let order = order_by_key
             .get(&(row.bpm_ip, row.stream_key.clone()))
             .copied()
@@ -872,6 +889,25 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
             intensity: None,
         });
     }
+    // Analyze stored turn indices before the full-spill algorithm truncates
+    // unequal/nonfinite prefixes. A bad first sample is outside both windows.
+    let early_measurement = archive_gate
+        .as_ref()
+        .filter(|_| qualified_mode)
+        .map(|proof| injection::measure_archive(&input, proof));
+    if early_measurement.is_none() {
+        input.warnings.push("injection estimate unavailable: archive beam or acquisition-time mode evidence is missing".into());
+    }
+    input.traces.retain_mut(|trace| {
+        trace.samples.truncate(usable_turns_by_source[&trace.id]);
+        if trace.samples.is_empty() {
+            input
+                .warnings
+                .push(format!("{} has no usable position prefix", trace.id));
+            return false;
+        }
+        true
+    });
     let mut settings = job.settings;
     // This remains a private analysis parameter, independent of operational quality.
     settings.spec.quality.require_intensity = false;
@@ -893,6 +929,7 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
             processing_ms: start.elapsed().as_millis() as u64,
             superseded_acquisitions: 0,
             effective_spec: settings.spec,
+            injection: early_measurement,
             sources,
             planes,
             warnings: input.warnings,
@@ -902,8 +939,8 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
             sha256: job.archive.sha256,
             manifest_sha256: job.manifest_sha256,
             capture_status: job.archive.capture_status,
-            beam_start_turn: manifest.beam_evidence.window_start,
-            beam_end_turn: manifest.beam_evidence.window_end,
+            beam_start_turn: gate_bounds.window_start,
+            beam_end_turn: gate_bounds.window_end,
             usable_turns_by_source,
         },
     })
@@ -944,7 +981,7 @@ fn verify_recorded_sources(
     Ok(())
 }
 
-fn finite_prefix(bundle: &Path, row: &PositionStream) -> Result<Vec<f32>> {
+fn read_position(bundle: &Path, row: &PositionStream) -> Result<Vec<f32>> {
     ensure!(
         row.sample_count <= MAX_SAMPLES,
         "archive position array exceeds sample limit"
@@ -952,14 +989,16 @@ fn finite_prefix(bundle: &Path, row: &PositionStream) -> Result<Vec<f32>> {
     // The exporter has already rejected links, traversal, and undeclared payloads.
     let mut reader = BufReader::new(File::open(bundle.join(&row.payload_file))?);
     let mut samples = Vec::with_capacity(row.sample_count);
+    let mut prefix_ended = false;
     for _ in 0..row.sample_count {
         let mut bytes = [0; 4];
         reader.read_exact(&mut bytes)?;
         let value = f32::from_le_bytes(bytes);
-        if !value.is_finite() {
+        prefix_ended |= !value.is_finite();
+        samples.push(value);
+        if prefix_ended && samples.len() >= injection::REQUIRED_TURNS {
             break;
         }
-        samples.push(value);
     }
     Ok(samples)
 }
