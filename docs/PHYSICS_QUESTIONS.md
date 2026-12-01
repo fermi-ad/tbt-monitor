@@ -68,6 +68,18 @@ median and 95th-percentile latency, misses and unknowns over 100 consecutive
 expected injections. Historical replay establishes algorithm and matching
 behavior. Fresh beam and a visible client establish operational performance.
 
+The December 1 shadow run covered 100 consecutive expected first-injection
+cycles. Independent timing, machine-mode and kicker records qualified all 100
+opportunities. The collector accepted 30 beam captures and found no beam on
+70 cycles. The processor published a status before the next cycle on all 100.
+H supplied 17 usable tune changes and V supplied four. Clock-to-gateway
+latency was 2.383 s at the median and 2.388 s at the 95th percentile. For the
+48 W5 status frames with receipts, clock-to-frame latency was 2.447 s at the
+median and 2.493 s at the 95th percentile. Numerical display receipts
+confirmed six H and one V before the next cycle. Visibility of the other
+usable results remains unmeasured. These figures describe this operating
+interval and the clients that were actually observing it.
+
 ## 2026-12-01 — Does the transient repeat under another machine setting?
 
 Run the same alignment, spectral, phase, orbit, and momentum analyses using
