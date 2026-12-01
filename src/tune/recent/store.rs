@@ -1,9 +1,15 @@
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::{path::Path, time::Duration};
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::Path,
+    time::Duration,
+};
 
 const FILENAME: &str = "recent-injections/history.sqlite";
 const SCHEMA: &str = r#"
@@ -37,30 +43,61 @@ fn has_schema(db: &Connection) -> Result<bool> {
     )?)
 }
 
-/// Each writer serializes identity resolution, data change, eviction and revision
-/// in one SQLite transaction. DELETE journaling allows a truly read-only sidecar
-/// to open the DB on a read-only volume without creating -wal or -shm files.
-fn write(dir: &Path, action: impl FnOnce(&Transaction<'_>) -> Result<bool>) -> Result<()> {
-    let path = dir.join(FILENAME);
-    std::fs::create_dir_all(path.parent().expect("database has a directory"))?;
+/// A different service UID may add archive rows through the same setgid directory.
+fn create_shared_file(path: &Path) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o660)
-            .open(&path)
-        {
-            Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o660))?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.into()),
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o660);
     }
-    let mut db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(4))?;
+    match options.open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o660))?;
+            }
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_for_sqlite_lock(attempt: i32) -> bool {
+    // A reader can briefly delay the final exclusive commit. On a slow or
+    // busy disk, keep the original transaction rather than discard its shot.
+    if attempt == 200 || attempt > 200 && attempt % 1200 == 0 {
+        eprintln!("Recent injection writer is waiting for a SQLite lock");
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    true
+}
+
+/// All writers, including archive seed processes, queue at the same kernel
+/// lock before opening SQLite. This prevents a backfill loop repeatedly
+/// winning BEGIN IMMEDIATE while another publisher's busy timeout expires.
+/// Use a separate, persistent file: closing an unrelated descriptor on the
+/// database inode itself can release SQLite's process-owned POSIX locks.
+fn write(dir: &Path, action: impl FnOnce(&Transaction<'_>) -> Result<bool>) -> Result<()> {
+    let path = dir.join(FILENAME);
+    let folder = path.parent().expect("database has a directory");
+    fs::create_dir_all(folder)?;
+    let lock_path = folder.join("writer.lock");
+    let lock = match create_shared_file(&lock_path)? {
+        Some(file) => file,
+        None => File::open(&lock_path)?,
+    };
+    FileExt::lock_exclusive(&lock).context("lock recent injection writer")?;
+    drop(create_shared_file(&path)?);
+    let mut db = Connection::open(&path)?;
+    db.busy_handler(Some(wait_for_sqlite_lock))?;
     db.pragma_update(None, "foreign_keys", true)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin recent injection write")?;
     if !has_schema(&tx)? {
         tx.execute_batch(SCHEMA)?;
     }
@@ -68,7 +105,10 @@ fn write(dir: &Path, action: impl FnOnce(&Transaction<'_>) -> Result<bool>) -> R
     if changed {
         tx.execute("UPDATE meta SET revision=revision+1 WHERE singleton=1", [])?;
     }
-    tx.commit()?;
+    tx.commit().context("commit recent injection write")?;
+    // Drop the SQLite connection before releasing the independent writer lock.
+    drop(db);
+    drop(lock);
     Ok(())
 }
 

@@ -319,3 +319,51 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
     eprintln!("200-injection, 1,024-window/plane, 120-BPM reply: {bytes} bytes");
     assert!(bytes < super::super::history::MAX_RESULT_BYTES);
 }
+
+#[test]
+fn slow_readonly_snapshot_cannot_drop_queued_writes() -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    use std::{sync::mpsc, time::Duration};
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    upsert_shot(dir, &shot(1))?;
+    let mut readonly = Connection::open_with_flags(
+        dir.join("recent-injections/history.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let snapshot = readonly.transaction()?;
+    let count = || snapshot.query_row("SELECT COUNT(*) FROM shots", [], |r| r.get::<_, usize>(0));
+    assert_eq!(count()?, 1);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        for n in [2, 3] {
+            let ready = ready_tx.clone();
+            let done = done_tx.clone();
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                done.send(upsert_shot(dir, &shot(n))).unwrap();
+            });
+        }
+        ready_rx.recv()?;
+        ready_rx.recv()?;
+        // Longer than the former four-second writer busy timeout. While one
+        // writer waits to commit, the other waits at the process-shared lock.
+        let waiting = done_rx.recv_timeout(Duration::from_millis(4300));
+        snapshot.commit()?;
+        assert!(
+            matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)),
+            "a queued write returned before the held read transaction closed: {waiting:?}"
+        );
+        done_rx.recv_timeout(Duration::from_secs(15))??;
+        done_rx.recv_timeout(Duration::from_secs(15))??;
+        Ok(())
+    })?;
+    let p = page(dir, 20, OrbitSlice::Early)?;
+    assert_eq!(
+        p.shots.iter().map(|s| s.source_time_ms).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    Ok(())
+}
