@@ -276,6 +276,49 @@ def main():
         process = start_processor()
         resumed = wait(lambda: (lambda row: json.loads(row[1]) if row and json.loads(row[1])["generation"] > last_generation else False)(output.latest("{DR:TUNE}:RESULT_R")), "restart after failed generation")
         assert resumed["source_time_ms"] == stamp
+        # Start a fresh raw fixture after the outage; the processor was already
+        # restarted while the node was down, so its raw acquisition cache is empty.
+        raw_again = subprocess.Popen([args.redis_server, "--bind", "127.0.0.1", "--port", "16391",
+                                      "--save", "", "--appendonly", "no", "--dir", str(root)],
+                                     stdout=open(root / "raw-resumed.log", "wb"), stderr=subprocess.STDOUT)
+        processes.append(raw_again)
+        wait(lambda: raw.cmd("PING") == b"PONG", "restarted raw fixture")
+        ageing = int(time.time() * 1000) - 26000
+        raw.cmd("XADD", "TEST_MODE_R", f"{ageing - 3000}-0", "_", struct.pack("<I", 0))
+        for offset in (-1500, 0, 1500):
+            for board in (raw, raw_v):
+                board.cmd("XADD", mode_key, f"{ageing + offset}-0", "_", struct.pack("<I", 0))
+
+        def publish_four(target):
+            for j, source in enumerate(sources):
+                q = 0.65 if source["plane"] == "H" else 0.715
+                waveform = [math.cos(2 * math.pi * q * turn + j * 0.2) for turn in range(1024)]
+                node(source).cmd("XADD", source["position_key"], f"{target}-1", "_", struct.pack("<1024f", *waveform))
+                node(source).cmd("XADD", source["intensity_key"], f"{target}-1", "_", struct.pack("<1024f", *([500.] * 1024)))
+
+        publish_four(ageing)
+        age_record = wait(lambda: fast_result("live", ageing), "aged capture with both boards qualified")
+        age_proof = age_record["injection"]["mode_evidence"]
+        assert age_proof["global"]["qualified"] and all(m["qualified"] for m in age_proof["digitizers"].values())
+        expiry = wait(lambda: (lambda row: row if int(row[0].split("-")[0]) > ageing + 30000 else None)
+                      (output.latest("{DR:TUNE}:INJ:H:VALID_R")), "native age transition")
+        assert struct.unpack("<I", expiry[1])[0] == 0 and math.isnan(native("H:DQ_R", "<d"))
+        assert fast_result() == age_record and native("PUBLISHED_MS_R", "<Q") == age_record["published_at_ms"]
+
+        # Several individually settled acquisitions arrive while a mode read is
+        # awaiting its trailing bracket. The audit source carries each known skip.
+        burst = set()
+        for _ in range(5):
+            target = int(time.time() * 1000)
+            publish_four(target)
+            burst.add(target)
+            time.sleep(0.36)
+        skipped = wait(lambda: (lambda row: json.loads(row[1]) if row else None)
+                       (output.latest("{DR:TUNE}:INJ:SKIPPED_R")), "actual skipped event on audit stream")
+        assert skipped["source_time_ms"] in burst and skipped["result_kind"] == "superseded"
+        assert skipped["injection"] is None and len(skipped["sources"]) == len(sources)
+        assert all(row["source_stream_id"] == f'{skipped["source_time_ms"]}-1' for row in skipped["sources"])
+        assert fast_result()["result_kind"] != "superseded"
         report = dict(ok=True, state=str(root), source_time_ms=stamp, generations=[result["generation"], second["generation"], identical["generation"], partial["generation"], refreshed["generation"], restored["generation"], failure["generation"]], publication_id=publication_id, h_q=result["planes"]["H"]["q"], v_q=result["planes"]["V"]["q"], checks=["exact raw IDs and lengths", "synthetic tagging with explicit override", "CAS rejection", "same-input reanalysis", "stale scalar NaN", "restart original source age", "heartbeat healthcheck", "publication clock", "bounded result retention", "source failure snapshot", "schema/default PV keys", "idempotent apply", "acquisition-time synthetic mode", "identical sample new source ID", "bounded partial settle", "late exact intensity refresh", "raw Redis invariance"])
         report["checks"] += ["wrong-type preflight prevents partial status publication", "future-ID preflight prevents partial status publication", "heartbeats do not republish unchanged result"]
         report["checks"] += ["failed generations survive restart"]
@@ -289,7 +332,9 @@ def main():
         assert "conflicting result for the same acquisition generation" not in (root / "stderr.log").read_text()
         report["checks"] += ["missing board mode is unqualified", "board-only test mode excludes H while V is independently qualified",
                              "retained board mode and original samples survive restart", "heartbeat creates no extra injection scalar points"]
-        report["checks"] += ["retained history identity and original bytes survive restart"]
+        report["checks"] += ["retained history identity and original bytes survive restart",
+                             "native age transition preserves actual measurement timestamp",
+                             "overloaded scheduler emits exact superseded source IDs on independent Redis audit stream"]
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report))
     finally:
