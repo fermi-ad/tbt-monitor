@@ -1,9 +1,11 @@
 # Delivery Ring tune and orbit in Ghostty
 
-Run the CLX launcher from a Ghostty terminal. The viewer opens on the recent
-injection tune plot. It reads the Delivery Ring IOC at `10.200.12.21:5075`
-and displays the accepted measurement spec. Shared measurement settings
-are applied in BPM Hub.
+On CLX, place `scripts/launch-tune-tui` and `scripts/tune-tui.image` in the
+same directory and run `./launch-tune-tui` from Ghostty. The launcher pulls
+the pinned image into your CLX scratch directory. The viewer opens on the
+recent injection tune plot and reads the Delivery Ring IOC directly at
+`10.200.12.21:5075`. It displays the accepted measurement spec. Shared
+measurement settings are applied in BPM Hub.
 
 ## Controls
 
