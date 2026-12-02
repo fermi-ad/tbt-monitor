@@ -1,0 +1,6 @@
+*
+!Dockerfile.tune-tui
+!LICENSE
+!tune-tui/
+!tune-tui/**
+tune-tui/target/

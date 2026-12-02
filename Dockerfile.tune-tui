@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+ARG RUST_VERSION=1.88
+
+FROM rust:${RUST_VERSION}-bookworm AS app
+WORKDIR /build
+COPY tune-tui/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked --bin tune-tui \
+ && install -D -m755 -s target/release/tune-tui /app/tune-tui
+
+FROM debian:bookworm-slim AS pva
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates git libevent-dev libreadline-dev libtirpc-dev perl \
+    && rm -rf /var/lib/apt/lists/*
+ENV EPICS_BASE=/opt/epics-base EPICS_PVXS=/opt/pvxs EPICS_HOST_ARCH=linux-x86_64
+RUN git clone --depth 1 --branch R7.0.8.1 https://github.com/epics-base/epics-base.git "$EPICS_BASE" \
+ && make -C "$EPICS_BASE" -j"$(nproc)"
+RUN git clone --depth 1 --branch 1.4.1 https://github.com/epics-base/pvxs.git "$EPICS_PVXS" \
+ && printf 'EPICS_BASE=%s\n' "$EPICS_BASE" > "$EPICS_PVXS/configure/RELEASE.local" \
+ && make -C "$EPICS_PVXS" -j"$(nproc)"
+RUN install -D -m755 -s "$EPICS_PVXS/bin/$EPICS_HOST_ARCH/pvxcall" /pva/usr/local/bin/pvxcall \
+ && install -D -m755 -s "$EPICS_PVXS/bin/$EPICS_HOST_ARCH/pvxget" /pva/usr/local/bin/pvxget \
+ && mkdir -p /pva/usr/local/lib \
+ && cp -a "$EPICS_BASE/lib/$EPICS_HOST_ARCH/"libCom.so* /pva/usr/local/lib/ \
+ && cp -a "$EPICS_PVXS/lib/$EPICS_HOST_ARCH/"libpvxs.so* /pva/usr/local/lib/ \
+ && find /pva/usr/local/lib -type f -exec strip --strip-unneeded {} + \
+ && install -D -m644 "$EPICS_BASE/LICENSE" /pva/usr/share/doc/tune-tui/LICENSE.epics-base \
+ && install -D -m644 "$EPICS_PVXS/LICENSE" /pva/usr/share/doc/tune-tui/LICENSE.pvxs
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libevent-2.1-7 libevent-pthreads-2.1-7 libreadline8 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /config /session
+COPY --from=pva /pva/ /
+COPY --from=app /app/tune-tui /usr/local/bin/tune-tui
+COPY LICENSE /usr/share/doc/tune-tui/LICENSE
+RUN ldconfig \
+ && ldd /usr/local/bin/pvxcall /usr/local/bin/pvxget > /tmp/pva-links \
+ && ! grep -q 'not found' /tmp/pva-links \
+ && rm /tmp/pva-links \
+ && /usr/local/bin/tune-tui --help > /dev/null
+
+# Extraction works with the single UID/GID available to stock CLX rootless Podman.
+FROM scratch
+COPY --from=runtime --chown=0:0 / /
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.title="Delivery Ring tune and orbit" \
+      org.opencontainers.image.source="https://github.com/fermi-ad/tbt-monitor" \
+      org.opencontainers.image.revision="$VCS_REF"
+ENV PATH=/usr/local/bin:/usr/bin:/bin \
+    HOME=/session TMPDIR=/session \
+    TUNE_TUI_PREFS_FILE=/config/preferences.json \
+    TUNE_TUI_REVISION="$VCS_REF" \
+    EPICS_PVA_AUTO_ADDR_LIST=NO EPICS_PVA_ADDR_LIST=""
+WORKDIR /session
+ENTRYPOINT ["/usr/local/bin/tune-tui"]
