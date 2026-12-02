@@ -1,63 +1,48 @@
-# Delivery Ring tune and orbit in Ghostty
+# Delivery Ring console in Ghostty
 
 On CLX, place `scripts/launch-tune-tui` and `scripts/tune-tui.image` in the
-same directory and run `./launch-tune-tui` from Ghostty. The launcher pulls
-the pinned image into your CLX scratch directory. The viewer opens on the
-recent injection tune plot and reads the Delivery Ring IOC directly at
-`10.200.12.21:5075`. It displays the accepted measurement spec. Shared
-measurement settings are applied in BPM Hub.
+same directory and run `./launch-tune-tui` in Ghostty. The launcher pulls the
+pinned image into CLX scratch. The console opens the original Delivery Ring
+page and connects directly to the IOC at `10.200.12.21:5075`. It uses the
+BPM Hub renderer, including Kitty graphics and pixel mouse support in
+Ghostty. The IOC applies its existing permissions to all setting changes.
 
-## Controls
+## Original controls
 
-| Key | Action |
-| --- | --- |
-| F1 / F2 / F3 / F4 | Live injections, saved shots, current orbit, shared spec |
-| 1 / 2 / 3 | Compare injections, plot tune by turn, plot orbit for the selected shot |
-| s / k / r | Turns 2–465, turns 2–1,000, or enter a custom range |
-| x / y / b | Horizontal, vertical, or both planes |
-| ← / → | Select an injection, holding the recent history |
-| p / n | Toggle hold or set recent history depth |
-| [ / ] | Inspect a BPM by its physical slot |
-| d | Switch from ΔQ to first and last Q on the live comparison plot |
-| f | Switch early/full spill on the live plot, or refit/compare a saved shot |
-| PgUp / PgDn | Page through saved shots |
-| F5 | Refresh from the IOC |
-| S | Save personal display defaults |
-| q | Quit |
+- Click **TUNE** and **Recent injections** to open the rolling plot. Click
+  **Tune/turn** and **2–1000**, or use **2** and **k** inside that view.
+  Click **N** or press **n** to edit the history depth. **Live** or **End**
+  resumes the newest shot after holding a selection. **Custom** accepts an
+  inclusive range or a single turn.
+- **Overview** retains the orbit source and event selectors, ghosts and
+  depth, references, and delta plots. Scroll over a plot to zoom, drag to
+  pan, and click the BPM or axis to inspect or edit the display range.
+- **TBT**, **3D**, **History**, **Replay**, **Settings**, **Copy**, and
+  **Export** use the Delivery Ring page's original workflow. Exports and
+  orbit reference files are kept in the launcher's CLX scratch exports
+  directory. **?** opens the page help.
+- Run `./launch-tune-tui --tune-1000` to open directly on the extended tune
+  plot. Add `--read-only` to refuse live setting changes for that session.
 
-Turn ranges are inclusive. Tune plots use the complete 128-turn windows in
-the requested range. Peak ΔQ keeps its sign relative to the first scheduled
-fit. A missing fit leaves a gap in the curve. The summaries distinguish
-missing coverage from quality rejections. Orbit uses the named beam order
-and reports the number of valid turns when the IOC provides counts. HP201
-and VP204 remain at their physical slots when either reading is missing.
+## Build and replay locally
 
-The current Delivery Ring IOC serves recorded tune results in **Saved
-shots** and range-specific orbit in the rolling **Live** view. A saved shot
-shows **Recorded only** when the IOC has no retained waveforms for that
-generation. Saved-shot orbit and private refits become available as the IOC
-serves those data. Press **f** to refit a saved result with retained waveforms.
-Launch with `--refit-threshold COUNTS` to use a different beam threshold for
-that refit. Press **f** again after it completes to compare against the
-recorded result. A refit never changes shared settings.
-
-**S** writes the current screen, plot, planes, range, and depth to
-`$XDG_CONFIG_HOME/tune-tui/preferences.json` or
-`~/.config/tune-tui/preferences.json`. The CLX launcher mounts the preferences
-directory and sets `TUNE_TUI_PREFS_FILE`.
-
-## Local development
-
-Build this package independently. The runtime needs EPICS PVXS's
-`pvxcall` and `pvxget` in `PATH`. Their paths can also be supplied via
-`TUNE_TUI_PVXCALL` and `TUNE_TUI_PVXGET`.
+Build the standalone package with EPICS Base and PVXS installed. Set
+`EPICS_BASE`, `EPICS_PVXS`, and `EPICS_HOST_ARCH` to their build paths.
+If PVXS uses a separately installed libevent, set `EPICS_PVXS_LIBEVENT`
+to its installation prefix.
 
 ```sh
 cargo build --locked --manifest-path tune-tui/Cargo.toml
-tune-tui/target/debug/tune-tui --ioc 127.0.0.1:5075 --range 2-1000
+tune-tui/target/debug/tune-tui --ioc 127.0.0.1:5075 --tune-1000
 ```
 
-Supply the isolated IOC host and port when using fixture data. Add
-`--once` to print a JSON read, or `--snapshot 120x40` to print a terminal
-frame. Use `--once --capture ID --generation N --refit` to verify a saved
-waveform refit, optionally with `--refit-threshold COUNTS`.
+The local replay entry point uses `--recent-replay STATE_DIR` and
+`--processor PATH` to display a recording with the original recent-injection
+plots. Add `--tune-1000` to start on turns 2–1,000.
+
+Read-only diagnostics are available through `--once --screen live|saved|orbit|spec`.
+They use `pvxcall` and `pvxget` from `PATH`, with optional
+`TUNE_TUI_PVXCALL` and `TUNE_TUI_PVXGET` path overrides. A selected
+generation's exact waveform refit requires the IOC to advertise retained
+waveforms. The original position archive replay is available from the
+TUNE page through the existing IOC.

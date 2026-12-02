@@ -1,0 +1,12 @@
+[package]
+name = "test-ioc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A full-featured in-process PV Access test IOC: every scalar type, arrays, edges, structures, unions, tables and RPC services"
+
+[dependencies]
+epics-client = { path = "../epics-client" }
+pvxs-sys = "0.1"
+anyhow.workspace = true

@@ -18,6 +18,7 @@ use crate::data::{MAX_SHOTS, TurnRange};
 pub enum Screen {
     #[default]
     Live,
+    Tune,
     Saved,
     Orbit,
     Spec,
@@ -32,16 +33,6 @@ pub enum View {
     Orbit,
 }
 
-impl View {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ByShot => "By shot",
-            Self::Tune => "Tune/turn",
-            Self::Orbit => "Shot orbit",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaneChoice {
@@ -49,16 +40,6 @@ pub enum PlaneChoice {
     V,
     #[default]
     Both,
-}
-
-impl PlaneChoice {
-    pub fn indices(self) -> &'static [usize] {
-        match self {
-            Self::H => &[0],
-            Self::V => &[1],
-            Self::Both => &[0, 1],
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

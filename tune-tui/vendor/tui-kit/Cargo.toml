@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tui-core",
+    "crates/tui-theme",
+    "crates/tui-gfx",
+    "crates/tui-term",
+    "crates/epics-client",
+    "crates/pv-registry",
+    "crates/test-support",
+    "crates/test-ioc",
+]
+exclude = ["vendor/pvxs-sys"]
+
+# For this repo's own builds and tests. A TUI that uses the kit patches
+# pvxs-sys in its own workspace (patches here do not reach it).
+[patch.crates-io]
+pvxs-sys = { path = "vendor/pvxs-sys" }
+
+[workspace.package]
+version = "0.11.0"
+edition = "2021"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+
+# Kept to the versions the TUIs use, so one copy of each ends up in a TUI.
+[workspace.dependencies]
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+crossbeam-channel = "0.5"
+tracing = "0.1"
+thiserror = "1"
+anyhow = "1"
+once_cell = "1"
+libc = "0.2"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+fontdue = "0.9"
+flate2 = "1"
+png = "0.17"
+base64 = "0.22"

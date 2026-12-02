@@ -103,6 +103,10 @@ elif command == "image" and options[0] == "rm":
     image_path.unlink()
 elif command == "run":
     assert image_path.exists()
+    if contents := os.environ.get("FIXTURE_EXPORT"):
+        export_mount = next(arg[len("--volume="):-len(":/exports:rw")]
+                            for arg in options if arg.endswith(":/exports:rw"))
+        (Path(export_mount) / "orbit-reference.json").write_text(contents)
     if os.environ.get("FIXTURE_HOLD") == digest:
         (fixture / "active").touch()
         deadline = time.monotonic() + 15
@@ -115,9 +119,11 @@ else:
 ''',
         )
 
-    def invocation(self, digest, *args, free=9000000, hold="", launcher=LAUNCHER):
+    def invocation(self, digest, *args, free=9000000, hold="", launcher=LAUNCHER,
+                   graphics="", export=""):
         env = os.environ.copy()
-        for key in ("REGISTRY_AUTH_FILE", "TUNE_TUI_IMAGE", "TUNE_TUI_MIN_FREE_KIB"):
+        for key in ("REGISTRY_AUTH_FILE", "TUNE_TUI_IMAGE", "TUNE_TUI_MIN_FREE_KIB",
+                    "TUNE_TUI_GRAPHICS"):
             env.pop(key, None)
         env.update(
             PATH=f"{self.tools}:{env['PATH']}",
@@ -127,9 +133,12 @@ else:
             FIXTURE_ROOT=str(self.fake),
             FIXTURE_FREE_KIB=str(free),
             FIXTURE_HOLD=hold,
+            FIXTURE_EXPORT=export,
         )
         if digest:
             env["TUNE_TUI_IMAGE"] = REGISTRY + digest
+        if graphics:
+            env["TUNE_TUI_GRAPHICS"] = graphics
         command = [
             "/bin/bash", "-c", 'source "$1"; launch "$2" "${@:3}"', "launcher-test",
             str(launcher), str(self.scratch_account), *args,
@@ -162,7 +171,9 @@ else:
         self.assertIn("--read-only", first_run["args"])
         self.assertEqual(first_run["auth"], str(host_credentials))
         self.assertIn(f"--volume={self.home / '.config/tune-tui'}:/config:rw", first_run["args"])
+        self.assertIn(f"--volume={self.scratch / 'exports'}:/exports:rw", first_run["args"])
         self.assertIn(f"--volume={first_run['tmpdir']}:/session:rw", first_run["args"])
+        self.assertFalse(any(arg.startswith("--env=TUNE_TUI_GRAPHICS=") for arg in first_run["args"]))
         for entry in events:
             for field in ("home", "tmpdir", "config", "runtime"):
                 self.assertTrue(Path(entry[field]).is_relative_to(self.scratch))
@@ -172,6 +183,28 @@ else:
         self.assertEqual(list(self.scratch.joinpath("sessions").iterdir()), [])
         self.assertEqual(sorted(p.relative_to(self.home).as_posix() for p in self.home.rglob("*")),
                          [".config", ".config/tune-tui"])
+
+    def test_exports_persist_between_sessions_and_graphics_override_is_forwarded(self):
+        result = self.run_launcher(CURRENT, graphics="kitty", export='{"orbit":"DISPLAY"}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_launcher(CURRENT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        runs = [entry["args"] for entry in self.events() if entry["command"] == "run"]
+        self.assertIn("--env=TUNE_TUI_GRAPHICS=kitty", runs[0])
+        export = self.scratch / "exports/orbit-reference.json"
+        self.assertEqual(export.read_text(), '{"orbit":"DISPLAY"}')
+        self.assertEqual(list(self.scratch.joinpath("sessions").iterdir()), [])
+        self.assertFalse(any(self.home.rglob("orbit-reference.json")))
+
+    def test_exports_directory_rejects_symlink_outside_scratch(self):
+        self.scratch.mkdir()
+        self.scratch.joinpath("exports").symlink_to(self.home, target_is_directory=True)
+        result = self.run_launcher(CURRENT)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Scratch directory is a symlink", result.stderr)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(list(self.home.iterdir()), [])
 
     def test_insufficient_scratch_stops_before_pull_and_leaves_home_untouched(self):
         result = self.run_launcher(CURRENT, "--once", free=300)

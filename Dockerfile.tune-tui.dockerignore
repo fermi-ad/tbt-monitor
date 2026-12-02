@@ -4,3 +4,4 @@
 !tune-tui/
 !tune-tui/**
 tune-tui/target/
+tune-tui/**/target/

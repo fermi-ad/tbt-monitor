@@ -1,10 +1,9 @@
 use std::{env, ffi::OsString, process::Command, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::data::{Capture, CapturedShot, CurrentOrbit, Page, SavedPage, TurnRange};
+use crate::data::{CurrentOrbit, TurnRange};
 
 const LIST: &str = "DR:TUNE_CAPTURE_LIST_RPC";
 const GET: &str = "DR:TUNE_CAPTURE_GET_RPC";
@@ -27,14 +26,6 @@ pub struct RecentQuery {
     pub depth: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct CaptureView {
-    pub capture: Capture,
-    pub orbit: Option<Page>,
-    pub waveforms: Waveforms,
-    pub refit: bool,
-}
-
 #[derive(Clone, Debug, Default)]
 pub enum Waveforms {
     #[default]
@@ -46,14 +37,6 @@ pub enum Waveforms {
 impl Waveforms {
     pub fn available(&self) -> bool {
         matches!(self, Self::Retained | Self::Partial)
-    }
-
-    pub fn describe(&self) -> &'static str {
-        match self {
-            Self::RecordedOnly => "Recorded only",
-            Self::Retained => "Retained waveforms",
-            Self::Partial => "Partial waveforms",
-        }
     }
 
     pub fn from_metadata(meta: &Value) -> Self {
@@ -76,26 +59,6 @@ impl Waveforms {
             _ => Self::RecordedOnly,
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct CaptureReply {
-    capture: Capture,
-    orbit: Option<Page>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RefitReply {
-    #[serde(flatten)]
-    capture: Capture,
-    orbit: Option<Page>,
-    retained: CapturedGeneration,
-}
-
-#[derive(Debug, Deserialize)]
-struct CapturedGeneration {
-    id: String,
-    generation: u64,
 }
 
 pub enum Replay {
@@ -207,12 +170,6 @@ impl Ioc {
         reply.result().map(Some)
     }
 
-    pub fn recent(&self, query: RecentQuery, known: Option<String>) -> Result<Option<Page>> {
-        self.recent_raw(query, known)?
-            .map(|v| serde_json::from_value::<Page>(v)?.project(query.range, query.depth))
-            .transpose()
-    }
-
     pub fn saved_raw(&self, before: Option<Value>) -> Result<Value> {
         let mut request = json!({"version": 1, "kind": "saved", "limit": 25});
         if let Some(cursor) = before {
@@ -221,10 +178,6 @@ impl Ioc {
         let reply = self.rpc(LIST, request)?;
         reply.ensure_status("ok")?;
         Ok(reply.meta)
-    }
-
-    pub fn saved(&self, before: Option<Value>) -> Result<SavedPage> {
-        Ok(serde_json::from_value(self.saved_raw(before)?)?)
     }
 
     fn capture_reply(&self, id: &str, generation: u64, range: TurnRange) -> Result<Reply> {
@@ -241,31 +194,6 @@ impl Ioc {
     pub fn capture_raw(&self, id: &str, generation: u64, range: TurnRange) -> Result<Value> {
         let reply = self.capture_reply(id, generation, range)?;
         Ok(json!({"meta": reply.meta, "result": reply.result()?}))
-    }
-
-    pub fn capture(&self, shot: &CapturedShot, range: TurnRange) -> Result<CaptureView> {
-        let reply = self.capture_reply(&shot.id, shot.generation, range)?;
-        let waveforms = Waveforms::from_metadata(&reply.meta);
-        let value = reply.result()?;
-        let (capture, orbit) = if value.get("capture").is_some() {
-            let CaptureReply { capture, orbit } = serde_json::from_value(value)?;
-            (capture, orbit)
-        } else {
-            (serde_json::from_value(value)?, None)
-        };
-        ensure!(
-            capture.acquisition_id == shot.id
-                && capture.generation == shot.generation
-                && capture.configuration_revision == shot.configuration_revision
-                && capture.source_time_ms == shot.source_time_ms,
-            "Saved capture does not match the selected generation"
-        );
-        Ok(CaptureView {
-            capture,
-            orbit: orbit.map(|page| page.project(range, 1)).transpose()?,
-            waveforms,
-            refit: false,
-        })
     }
 
     pub fn start_refit(
@@ -309,36 +237,6 @@ impl Ioc {
         }
     }
 
-    pub fn refit_view(
-        raw: Value,
-        shot: &CapturedShot,
-        range: TurnRange,
-        waveforms: Waveforms,
-    ) -> Result<CaptureView> {
-        ensure!(
-            raw["result_kind"] == "retained_waveform_replay",
-            "IOC did not return a retained-waveform refit"
-        );
-        let RefitReply {
-            capture,
-            orbit,
-            retained,
-        } = serde_json::from_value(raw)?;
-        ensure!(
-            retained.id == shot.id
-                && retained.generation == shot.generation
-                && capture.acquisition_id == shot.id
-                && capture.source_time_ms == shot.source_time_ms,
-            "Refit did not match the selected saved generation"
-        );
-        Ok(CaptureView {
-            capture,
-            orbit: orbit.map(|page| page.project(range, 1)).transpose()?,
-            waveforms,
-            refit: true,
-        })
-    }
-
     pub fn orbit(&self) -> Result<CurrentOrbit> {
         let output = self.task(
             &self.get,
@@ -371,6 +269,12 @@ impl Ioc {
             "IOC accepted spec has no revision or settings"
         );
         Ok(spec)
+    }
+
+    pub fn tune_result(&self) -> Result<Value> {
+        const RESULT: &str = "DR:BPM:TUNE:RESULT";
+        let output = self.task(&self.get, &["-w", "4", "-r", "field(value)", RESULT])?;
+        decode_quoted_json(pv_value(&output, RESULT)?)
     }
 }
 
