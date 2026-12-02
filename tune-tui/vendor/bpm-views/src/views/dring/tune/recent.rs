@@ -125,9 +125,16 @@ pub enum Control {
     EditRange,
     Range(TurnRange),
     Step(isize),
+    PreviousComplete(CompleteTune),
     Select(usize),
     Pause,
     Live,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompleteTune {
+    Vertical,
+    Both,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -280,6 +287,24 @@ pub struct Shot {
     pub h: Plane,
     #[serde(rename = "V")]
     pub v: Plane,
+}
+
+impl Shot {
+    pub fn complete_tune(&self) -> Option<CompleteTune> {
+        let complete = |plane: &Plane| {
+            TurnRange::FIRST_1000
+                .fits()
+                .all(|window| plane.fitted_q(window).is_some())
+        };
+        if !complete(&self.v) {
+            return None;
+        }
+        Some(if complete(&self.h) {
+            CompleteTune::Both
+        } else {
+            CompleteTune::Vertical
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -499,6 +524,26 @@ impl Recent {
             .or_else(|| shots.len().checked_sub(1))
     }
 
+    pub fn show_complete_tune(&self) -> bool {
+        self.view == View::Trajectory && !self.full_spill && self.range == TurnRange::FIRST_1000
+    }
+
+    fn previous_complete_tune(&self, group: CompleteTune) -> Option<usize> {
+        if !self.show_complete_tune() {
+            return None;
+        }
+        let shots = &self.visible()?.shots;
+        let selected = self.selected_index()?;
+        (0..selected)
+            .rev()
+            .chain((selected..shots.len()).rev())
+            .find(|&i| {
+                shots[i]
+                    .complete_tune()
+                    .is_some_and(|fit| fit == CompleteTune::Both || group == CompleteTune::Vertical)
+            })
+    }
+
     fn settings_changed(&mut self) {
         self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.latest = None;
@@ -569,6 +614,11 @@ impl Recent {
                 if let Some(i) = self.selected_index() {
                     let last = self.visible().unwrap().shots.len() - 1;
                     self.control(Control::Select(i.saturating_add_signed(delta).min(last)));
+                }
+            }
+            Control::PreviousComplete(group) => {
+                if let Some(i) = self.previous_complete_tune(group) {
+                    self.control(Control::Select(i));
                 }
             }
             Control::Select(i) => {
@@ -654,6 +704,8 @@ impl Recent {
             KeyCode::Char('n') => Control::EditLimit,
             KeyCode::Char('s') => Control::Range(TurnRange::STANDARD),
             KeyCode::Char('k') => Control::Range(TurnRange::FIRST_1000),
+            KeyCode::Char('g') => Control::PreviousComplete(CompleteTune::Both),
+            KeyCode::Char('v') => Control::PreviousComplete(CompleteTune::Vertical),
             KeyCode::Char('r' | 't') => Control::EditRange,
             KeyCode::Left | KeyCode::PageUp => Control::Step(-1),
             KeyCode::Right | KeyCode::PageDown => Control::Step(1),

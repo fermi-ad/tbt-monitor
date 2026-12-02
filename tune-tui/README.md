@@ -14,6 +14,10 @@ Ghostty. The IOC applies its existing permissions to all setting changes.
   Click **N** or press **n** to edit the history depth. **Live** or **End**
   resumes the newest shot after holding a selection. **Custom** accepts an
   inclusive range or a single turn.
+- In **Tune/turn** at **2–1000**, green traces have all 37 fits in both
+  planes. **Both 37/37** (**g**) cycles through these shots. **V 37/37**
+  (**v**) also includes shots with complete vertical coverage only. Both
+  buttons show the number of matches in the displayed history.
 - **Overview** retains the orbit source and event selectors, ghosts and
   depth, references, and delta plots. Scroll over a plot to zoom, drag to
   pan, and click the BPM or axis to inspect or edit the display range.

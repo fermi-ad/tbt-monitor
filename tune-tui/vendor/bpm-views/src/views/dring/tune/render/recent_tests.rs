@@ -1,4 +1,5 @@
 use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use epics_client::data::{PvData, Scalar, ScalarType};
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::{json, Value};
@@ -56,13 +57,22 @@ fn draw(t: &mut TuneState, pixels: bool) -> (String, usize) {
 }
 
 fn draw_size(t: &mut TuneState, pixels: bool, width: u16, height: u16) -> (String, usize) {
+    draw_with_ui(t, pixels, width, height, &mut Ui::default())
+}
+
+fn draw_with_ui(
+    t: &mut TuneState,
+    pixels: bool,
+    width: u16,
+    height: u16,
+    ui: &mut Ui,
+) -> (String, usize) {
     let _tier = crate::test_env::tier(pixels);
     let _drawing = crate::test_env::drawing();
     let mut terminal = Terminal::new(TestBackend::new(width, height + 6)).unwrap();
-    let mut ui = Ui::default();
     tui_gfx::begin_frame();
     terminal
-        .draw(|frame| render(t, &mut ui, frame, Rect::new(0, 4, width, height), 4.))
+        .draw(|frame| render(t, ui, frame, Rect::new(0, 4, width, height), 4.))
         .unwrap();
     let b = terminal.backend().buffer();
     let text = (4..height + 4)
@@ -70,6 +80,134 @@ fn draw_size(t: &mut TuneState, pixels: bool, width: u16, height: u16) -> (Strin
         .collect::<Vec<_>>()
         .join("\n");
     (text, tui_gfx::frame_images().len())
+}
+
+#[test]
+fn complete_fit_chips_navigate_the_full_early_grid_in_both_tiers() {
+    let mut payload = fixture();
+    let shots = payload["shots"].as_array_mut().unwrap();
+    shots.push(shots.last().unwrap().clone());
+    let ids = ["dual-old", "vertical-only", "dual-new", "vertical-reject"];
+    for (index, (shot, id)) in shots.iter_mut().zip(ids).enumerate() {
+        shot["id"] = json!(id);
+        shot["source_time_ms"] = json!(1000 * (index + 1));
+        shot["orbit_evidence"] = json!("live_paired_intensity");
+        shot["early_tune_evidence"] = json!("paired_live_intensity");
+        shot["early_tune_algorithm"] = json!("injection-tune-trajectory-v2");
+        for (plane, baseline) in [("H", 0.65), ("V", 0.75)] {
+            let fits: Vec<_> = TurnRange::FIRST_1000
+                .fits()
+                .enumerate()
+                .map(|(i, window)| {
+                    json!({"turn_start_1":window.start, "turn_stop_1":window.end,
+                        "q":baseline + 0.0001 * (i + index) as f64})
+                })
+                .collect();
+            shot[plane]["early_trajectory"] = json!(fits);
+            shot[plane]["orbit_counts"] = json!([999, 0, 999]);
+        }
+    }
+    // Both shots have finite Q in every window, including the rejected interior fit.
+    shots[1]["H"]["early_trajectory"][17]["reasons"] = json!(["low_bpm_support"]);
+    shots[3]["V"]["early_trajectory"][17]["reasons"] = json!(["weak_peak"]);
+
+    let mut t = TuneState::default();
+    t.recent.enter();
+    let press = |t: &mut TuneState, ch| {
+        t.recent_key(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    };
+    let assert_selection = |t: &TuneState, id| {
+        let shot = &t.recent.visible().unwrap().shots[t.recent.selected_index().unwrap()];
+        assert_eq!(shot.id, id);
+    };
+    let click = |t: &mut TuneState, ui: &Ui, text: &str, chip: &str| {
+        let (row, col) = text
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| line.find(chip).map(|col| (row, width_of(&line[..col]))))
+            .unwrap_or_else(|| panic!("missing {chip}\n{text}"));
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row: row as u16 + 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        let Some(TuneAction::RecentControl(control)) = t.recent_mouse_action(&mouse, ui) else {
+            panic!("{chip} has no click action\n{text}");
+        };
+        t.recent.control(control);
+    };
+
+    press(&mut t, '2');
+    press(&mut t, 'k');
+    t.recent.receive(&response(payload.to_string())).unwrap();
+    assert_selection(&t, "vertical-reject");
+    let dual_chip = "Both 37/37 · 2 (g)";
+    let vertical_chip = "V 37/37 · 3 (v)";
+    let (text, _) = draw_size(&mut t, false, 80, 30);
+    assert!(
+        text.contains(dual_chip) && text.contains(vertical_chip),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Complete H+V") && !text.contains("Complete V"),
+        "{text}"
+    );
+
+    for (key, id) in [
+        ('g', "dual-new"),
+        ('g', "dual-old"),
+        ('g', "dual-new"),
+        ('v', "vertical-only"),
+        ('v', "dual-old"),
+        ('v', "dual-new"),
+    ] {
+        press(&mut t, key);
+        assert_selection(&t, id);
+    }
+
+    let mut ui = Ui::default();
+    let (dual, images) = draw_with_ui(&mut t, true, 80, 30, &mut ui);
+    assert_eq!(images, 2);
+    for title in ["H Q vs stored turn", "V Q vs stored turn"] {
+        assert!(
+            dual.lines()
+                .any(|line| line.contains(title) && line.contains("Complete H+V")),
+            "{dual}"
+        );
+    }
+    click(&mut t, &ui, &dual, vertical_chip);
+    assert_selection(&t, "vertical-only");
+
+    let mut ui = Ui::default();
+    let (vertical, images) = draw_with_ui(&mut t, false, 80, 30, &mut ui);
+    assert_eq!(images, 0);
+    assert_eq!(vertical.matches("Complete V").count(), 1, "{vertical}");
+    assert!(
+        vertical
+            .lines()
+            .any(|line| line.contains("V Q vs stored turn") && line.contains("Complete V")),
+        "{vertical}"
+    );
+    assert!(!vertical.contains("Complete H+V"), "{vertical}");
+    click(&mut t, &ui, &vertical, dual_chip);
+    assert_selection(&t, "dual-old");
+
+    t.recent.control(Control::Select(3));
+    for mode in ['s', 'f', '1'] {
+        press(&mut t, 'k');
+        press(&mut t, mode);
+        let (text, _) = draw_size(&mut t, false, 80, 30);
+        assert!(
+            !text.contains("37/37 ·")
+                && !text.contains("Complete H+V")
+                && !text.contains("Complete V"),
+            "{text}"
+        );
+        press(&mut t, 'g');
+        press(&mut t, 'v');
+        assert_selection(&t, "vertical-reject");
+    }
 }
 
 #[test]
@@ -133,19 +271,19 @@ fn plot_series_keep_missing_slots_and_measured_turn_coordinates() {
     assert!(trend[0].ys[1].is_nan());
     assert_eq!(trend[0].ys[0], 0.02);
     recent.control(Control::View(View::Orbit));
-    let orbit = overlay_curves(&snap, "H", &recent, 0);
+    let orbit = overlay_curves(&snap, "H", &recent, 0, &[]);
     assert_eq!(orbit.last().unwrap().color, theme::WARN);
     assert_eq!(orbit[1].color, plane_color("H"));
     assert!(orbit.iter().all(|c| c.ys[1].is_nan()));
     recent.control(Control::View(View::Trajectory));
-    let early = overlay_curves(&snap, "H", &recent, 0);
+    let early = overlay_curves(&snap, "H", &recent, 0, &[]);
     assert_eq!(early.len(), snap.shots.len());
     assert_eq!(early[0].xs.len(), 15);
     assert_eq!(early[0].xs[0..3], [65.5, 89.5, 113.5]);
     assert_eq!(early[0].xs.last().copied(), Some(401.5));
     assert!(early[0].ys[1].is_nan());
     recent.control(Control::ToggleFullSpill);
-    let turn = overlay_curves(&snap, "H", &recent, 0);
+    let turn = overlay_curves(&snap, "H", &recent, 0, &[]);
     assert!(turn
         .iter()
         .any(|c| c.xs == [1024.5, 1280.5, 1536.5] && c.ys[1].is_nan()));
@@ -207,7 +345,7 @@ fn extended_range_keeps_gaps_and_marks_the_signed_excursion_in_each_plane() {
     t.recent.receive(&response(payload.to_string())).unwrap();
     t.recent.control(Control::Select(0));
     let snapshot = t.recent.visible().unwrap();
-    let h = overlay_curves(snapshot, "H", &t.recent, 0);
+    let h = overlay_curves(snapshot, "H", &t.recent, 0, &[]);
     let selected = h.last().unwrap();
     assert_eq!(selected.xs.len(), 37);
     assert!(selected.ys[2].is_nan() && selected.ys[10].is_nan());
