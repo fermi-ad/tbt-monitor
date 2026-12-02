@@ -28,11 +28,12 @@ timestamp.
 
 A common electronic tone can pass a frequency-agreement check across many
 digitizers. Compare the fitted complex BPM amplitudes with the lattice
-phase and beta functions in each window. Require at least 20 participating
-BPMs, normalized overlap of at least 0.80, and an advantage of at least
-0.10 over the conjugate pattern. Record the optics identity, raw candidate,
-participation, and rejection reason. Live beam evidence and the position-only
-archive evidence must be identifiable independently.
+phase and beta functions in each window. The original method required at
+least 20 participating BPMs, normalized overlap of at least 0.80, and an
+advantage of at least 0.10 over the conjugate pattern. Record the optics
+identity, raw candidate, participation, and rejection reason. Live beam
+evidence and the position-only archive evidence must be identifiable
+independently.
 
 In the frozen November 21 replay the spectral and spatial checks together
 accepted 250 H and 205 V pairs. With 50 generated windows per plane, the
@@ -91,3 +92,81 @@ setting before using the runner for a beam study. The fitted mechanism needs
 study-day chromaticities, sextupole strengths, full lattice functions and
 time-referenced injection waveforms. Record their units, timestamps and source
 with the associated setting.
+
+## 2026-12-01 — How repeatable are the tune and orbit from one injection to the next?
+
+Use the same recent beam-confirmed injections for each observable. Keep a
+shot in chronological order if either tune fit fails. Its measured orbit
+can still show what changed around the ring. A later trajectory or repeated
+analysis belongs with its original shot.
+
+Compare the orbit at one stored turn with the mean over turns 2–129 and
+338–465. Each BPM measures a signed beam-centroid position in millimetres.
+The spread of those positions across shots measures centroid repeatability.
+In the first 128 archived beam captures from November 30, calculate the
+sample standard deviation across shots at each BPM with finite early data,
+then take the median across BPMs in each plane. At turn 2 this gives 1.40 mm
+horizontally and 1.42 mm vertically. Averaging over turns 2–129 gives
+0.31 mm and 0.29 mm. These figures use archive-level beam qualification
+and the calibration of 70.9 mm per raw unit recorded for this fleet.
+
+For this cohort the signed tune-change trend should have 128 slots. The
+original method accepted 61 horizontal pairs and 65 vertical pairs. VP204
+has no finite early orbit in the cohort. Keep its position in the ring order
+and show a gap. Full-spill trajectories require a longer waveform than
+these 465-turn validation prefixes contain.
+
+## 2026-12-01 — Where within injection does tune move?
+
+The fixed change measurement compares a baseline with a later window through
+the rise. Turn 2 skips the contaminated first stored sample. A contiguous
+second 128-turn window would be turns 130–257, centered at 193.5, while
+the November 21 median was still moving. The study placed 90% of the change
+at approximately turn 433 horizontally and turn 375 vertically. The
+original late fit is centred at 401.5, when both planes still have
+appreciable coherent motion.
+
+Use 128-turn fits with the same lattice and data-quality checks every 24
+turns across the first 1,000 stored turns. Plot them at their centres.
+The shared display defaults to turns 2–465, with endpoints 2–129 and
+338–465. **Custom** selects another inclusive interval. For the shot-by-shot
+comparison, choose the first and last complete windows in that range before
+looking at each shot's quality. Extending the range to turn 512, for example,
+moves the last fit to turns 362–489. Overlapping fits share samples, so the
+24-turn step gives display spacing and each estimate still has 128 turns of
+support.
+
+Verify that the original two windows give the same accepted tune and gaps
+as the fixed measurement. In a position-only archive, retain a gap for any
+fit outside its recorded beam gate. The orbit calculation reports how many
+qualified turns contributed because that evidence can also end inside the
+requested range.
+
+## 2026-12-01 — Does the lattice overlap cutoff preferentially drop weaker motion?
+
+In the 128 archived November 30 captures, 122 H and 117 V late-window fits
+passed the spectral checks. With a lattice overlap cutoff of 0.80, 61 H and
+65 V late fits passed. At 0.60 the counts were 119 H and 115 V, with the 0.10
+margin over the conjugate pattern still required. The 0.60 cutoff also gave
+128 accepted baseline fits in each plane, so the accepted signed ΔQ counts
+were 119 H and 115 V.
+
+At turns 338–465, the rank correlation between fitted amplitude and overlap
+was 0.66 H and 0.88 V. Among the late fits that passed the spectral checks,
+the 0.80 cutoff accepted 17 of 61 H and 10 of 58 V in the lower-amplitude
+half. It accepted 44 of 61 H and 55 of 59 V in the upper half. The existing
+synthetic controls gave overlaps of 0.05 H and 0.02 V for common-phase
+pickup, 0.07–0.08 for the conjugate pattern, and at most 0.31 for independent
+noise. These controls characterize those generated signals and the
+acceptance counts describe the archive cohort.
+
+A separate replay of 40 full-length archived captures increased accepted
+fixed ΔQ pairs from 14 to 28 H and 14 to 30 V. The overlapping fits increased
+from 553 to 605 H and 541 to 611 V. The conjugate and shuffled BPM controls
+all failed at both cutoffs in that replay.
+
+Use the 0.60 cutoff for both the published endpoint comparison
+(`injection-tune-delta-v2`) and the overlapping fits
+(`injection-tune-trajectory-v2`). Retain the earlier method ID on previously
+recorded measurements so the 0.80 and 0.60 selection criteria remain
+identifiable. Compare operating periods using the recorded method.

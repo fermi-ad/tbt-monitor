@@ -119,7 +119,7 @@ def main():
         raw.cmd("XADD", "TEST_MODE_R", "*", "_", struct.pack("<I", 0))
         raw_snapshot = snap()
         fast = wait(lambda: fast_result("live", stamp), "synthetic injection result")
-        assert fast["algorithm"] == "injection-tune-delta-v1"
+        assert fast["algorithm"] == fast["injection"]["algorithm"] == "injection-tune-delta-v2"
         assert all(not mode["qualified"] for mode in fast["injection"]["mode_evidence"]["digitizers"].values())
         assert fast["synthetic"] and fast["processed_at_ms"] >= fast["captured_at_ms"]
         assert fast["published_at_ms"] >= fast["processed_at_ms"]

@@ -60,6 +60,8 @@ The headless `tbt-processor` adds the operational Delivery Ring TUNE path:
 raw Redis → Rust ensemble analysis → result Redis → IOC PVs → bpm-hub-tui.
 Its shared measurement specification, paper defaults, expert overrides, and
 quality/time semantics are documented in [TUNE prototype](docs/TUNE_PROTOTYPE.md).
+The [TUNE history guide](docs/TUNE_HISTORY.md) covers the live shot-by-shot
+tune and orbit displays in BPM Hub, saved captures, and archive replay.
 
 ## Quick start
 

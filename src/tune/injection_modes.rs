@@ -23,7 +23,10 @@ pub(super) struct ModeReader {
 
 impl ModeReader {
     pub(super) fn new(config: &SourceConfig) -> Result<Self> {
-        let policy = ArchivePolicy::default();
+        Self::with_policy(config, ArchivePolicy::default())
+    }
+
+    pub(super) fn with_policy(config: &SourceConfig, policy: ArchivePolicy) -> Result<Self> {
         let mut urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for source in &config.sources {
             urls.entry(source.digitizer.clone())

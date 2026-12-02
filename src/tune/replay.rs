@@ -1,5 +1,7 @@
 //! Position-only analysis of immutable captures verified by the Spark offloader.
 
+pub mod seed;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -778,6 +780,8 @@ struct PositionSource {
 #[derive(Deserialize)]
 struct PositionStream {
     source_id: String,
+    #[serde(default)]
+    source_endpoint: Option<String>,
     digitizer: String,
     stream_key: String,
     bpm_ip: String,

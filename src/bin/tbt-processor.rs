@@ -74,6 +74,8 @@ enum Command {
         #[arg(long, default_value = "/tmp")]
         replay_work_dir: PathBuf,
     },
+    /// Restore recent injection history from verified captures and saved trajectory generations.
+    RecentSeed(tbt_monitor::tune::replay::seed::SeedOptions),
     /// Run the position replay job prepared by the query sidecar.
     #[command(hide = true)]
     ReplayWorker {
@@ -156,6 +158,7 @@ fn main() -> Result<()> {
             };
             rpc::serve(listen, state_dir, replay)
         }
+        Command::RecentSeed(options) => tbt_monitor::tune::replay::seed::run(options),
         Command::ReplayWorker { job } => tbt_monitor::tune::replay::run_worker(&job),
     }
 }

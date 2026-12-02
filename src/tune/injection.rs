@@ -1,4 +1,4 @@
-//! Early injection diagnostic using two fixed 128-turn windows on the stored BPM arrays.
+//! Early injection tune fits using 128-turn windows on the stored BPM arrays.
 //! The physical turn origin may differ from the stored origin. A result describes the
 //! window endpoints and never attributes the arrival of the data to their center turn.
 
@@ -16,16 +16,27 @@ use super::types::{InjectionModes, SpillInput, TraceInput};
 use crate::archive::gate::{BeamEvidence, qualify_periodic_history, qualify_state_history};
 use crate::archive::runtime::{ArchivePolicy, unknown_mode, waveform_mode_interval};
 
-pub const ALGORITHM: &str = "injection-tune-delta-v1";
+pub const LEGACY_ALGORITHM: &str = "injection-tune-delta-v1";
+pub const ALGORITHM: &str = "injection-tune-delta-v2";
+pub const LEGACY_EARLY_TUNE_ALGORITHM: &str = "injection-tune-trajectory-v1";
+pub const EARLY_TUNE_ALGORITHM: &str = "injection-tune-trajectory-v2";
+pub const EARLY_TUNE_FIRST_TURN: usize = 2;
+pub const EARLY_TUNE_MAX_TURN: usize = 1000;
+pub const EARLY_TUNE_WINDOW_TURNS: usize = 128;
+// This step keeps both windows of the fixed ΔQ measurement on the grid.
+pub const EARLY_TUNE_STEP_TURNS: usize = 24;
 
-const LENGTH: usize = 128;
+const LENGTH: usize = EARLY_TUNE_WINDOW_TURNS;
 const FFT_LENGTH: usize = 4 * LENGTH;
-const EARLY_START: usize = 1; // zero-based: stored turns 2–129
+const EARLY_START: usize = EARLY_TUNE_FIRST_TURN - 1;
 const LATE_START: usize = 337; // zero-based: stored turns 338–465
 pub(super) const REQUIRED_TURNS: usize = LATE_START + LENGTH;
 const MIN_CHANNELS: usize = 20;
 const MIN_DIGITIZERS: usize = 4;
 const MIN_BEAM_FRACTION: f64 = 0.95;
+const MIN_LATTICE_OVERLAP: f64 = 0.60;
+const PLANES: [(&str, (f64, f64)); 2] = [("H", (0.60, 0.70)), ("V", (0.67, 0.75))];
+const ARCHIVE_COVERAGE_GAP: &str = "archive_beam_gate_does_not_cover_window";
 
 // FunctionsAtBPMs_newOptics_BPH301.dat from the November 21 reference monitor,
 // SHA-256 of original below. The CSV retains only BPM names and their plane's
@@ -97,6 +108,18 @@ pub struct InjectionWindow {
     pub numerical_passed: bool,
     pub reasons: Vec<String>,
 }
+
+/// One fit on the early-turn grid. A rejected or unmeasurable window has no tune.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EarlyTunePoint {
+    pub turn_start_1: usize,
+    pub turn_stop_1: usize,
+    pub q: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+pub type EarlyTuneTrajectory = BTreeMap<String, Vec<EarlyTunePoint>>;
 
 impl InjectionWindow {
     fn new(start: usize) -> Self {
@@ -174,11 +197,31 @@ pub fn measure_archive(input: &SpillInput, evidence: &BeamEvidence) -> Injection
     measure_with(input, Evidence::Archive(evidence), site_optics())
 }
 
+/// Sliding fits for the rolling display. The caller has checked the recorded
+/// mode evidence for this waveform against the active archive policy.
+pub fn early_trajectory_live(
+    input: &SpillInput,
+    checked_modes: &InjectionModes,
+) -> EarlyTuneTrajectory {
+    early_trajectory_with(input, Evidence::Live(Some(checked_modes)), site_optics())
+}
+
+/// Sliding position-only fits backed by the beam gate of a verified archive.
+pub fn early_trajectory_archive(
+    input: &SpillInput,
+    evidence: &BeamEvidence,
+) -> EarlyTuneTrajectory {
+    early_trajectory_with(input, Evidence::Archive(evidence), site_optics())
+}
+
 /// Preserve acquisition or transport failures even if some samples were present.
 /// Recheck positive claims against the retained samples and waveform interval so
 /// standalone raw inputs go through the same gates as the live reader.
-fn checked_modes(input: &SpillInput, recorded: &InjectionModes) -> InjectionModes {
-    let policy = ArchivePolicy::default();
+pub(super) fn checked_modes(
+    input: &SpillInput,
+    recorded: &InjectionModes,
+    policy: &ArchivePolicy,
+) -> InjectionModes {
     let mut modes = recorded.clone();
     let start = modes.interval_start_ms;
     let end = modes.interval_end_ms;
@@ -198,7 +241,7 @@ fn checked_modes(input: &SpillInput, recorded: &InjectionModes) -> InjectionMode
             high = high.max(ms);
             max_samples = max_samples.max(trace.samples.len());
         }
-        let required = waveform_mode_interval(low, high, max_samples, &policy);
+        let required = waveform_mode_interval(low, high, max_samples, policy);
         if start > required.0 || end < required.1 {
             modes.global = unknown_mode("mode_interval_does_not_cover_acquisition");
         }
@@ -221,94 +264,37 @@ fn measure_with(
     optics: Result<&Optics, &str>,
 ) -> InjectionResult {
     let mode_evidence = match evidence {
-        Evidence::Live(Some(modes)) => Some(checked_modes(input, modes)),
+        Evidence::Live(Some(modes)) => Some(checked_modes(input, modes, &ArchivePolicy::default())),
         Evidence::Live(None) => None,
         Evidence::Archive(_) => input.injection_modes.clone(),
     };
-    let live = matches!(evidence, Evidence::Live(_));
+    let fit_evidence = match evidence {
+        Evidence::Live(_) => Evidence::Live(mode_evidence.as_ref()),
+        Evidence::Archive(_) => evidence,
+    };
     let mut planes = BTreeMap::new();
-    for (plane, band) in [("H", (0.60, 0.70)), ("V", (0.67, 0.75))] {
-        let mut seen = BTreeSet::new();
-        let mut excluded = 0;
-        let traces: Vec<_> = input
-            .traces
-            .iter()
-            .filter(|t| t.plane == plane)
-            .filter(|t| {
-                let eligible = !live
-                    || (!input.synthetic
-                        && mode_evidence.as_ref().is_some_and(|m| {
-                            m.global.qualified
-                                && m.digitizers
-                                    .get(&t.digitizer)
-                                    .is_some_and(|board| board.qualified)
-                        }));
-                if !eligible {
-                    excluded += 1;
-                }
-                eligible
-            })
-            .collect();
-        let duplicate = traces.iter().any(|t| !seen.insert(&t.id));
-        let windows = [EARLY_START, LATE_START].map(|start| {
-            let mut window = match optics {
-                Ok(lattice) => evaluate(&traces, plane, band, start, evidence, lattice),
-                Err(reason) => {
-                    let mut window = InjectionWindow::new(start);
-                    window.reasons.push(reason.into());
-                    window
-                }
-            };
-            window.n_unqualified_mode = excluded;
-            if live {
-                match &mode_evidence {
-                    None => window.reasons.push("missing_mode_evidence".into()),
-                    Some(modes) if !modes.global.qualified => {
-                        window.reasons.push("unqualified_global_mode".into())
-                    }
-                    Some(_)
-                        if !input.synthetic
-                            && excluded > 0
-                            && (window.n_channels < MIN_CHANNELS
-                                || window.n_digitizers < MIN_DIGITIZERS) =>
-                    {
-                        window.reasons.push("unqualified_digitizer_mode".into())
-                    }
-                    Some(_) => {}
-                }
-            }
-            if input.synthetic {
-                window.reasons.push("synthetic_or_unqualified_mode".into());
-            }
-            if duplicate {
-                window.reasons.push("duplicate_bpm".into());
-            }
-            if !evidence.covers(start) {
-                window
-                    .reasons
-                    .push("archive_beam_gate_does_not_cover_window".into());
-            }
-            if window.reasons.is_empty() {
-                window.q = window.candidate_q;
-            }
-            window
-        });
+    for (plane, band) in PLANES {
+        let [early, late] = [EARLY_START, LATE_START].map(window_fitter(
+            input,
+            fit_evidence,
+            optics,
+            plane,
+            band,
+            true,
+        ));
         let mut reasons = Vec::new();
-        for (label, w) in ["early", "late"].into_iter().zip(&windows) {
+        for (label, w) in [("early", &early), ("late", &late)] {
             reasons.extend(w.reasons.iter().map(|r| format!("{label}_{r}")));
         }
-        let delta_q = windows[0]
-            .q
-            .zip(windows[1].q)
-            .map(|(early, late)| late - early);
+        let delta_q = early.q.zip(late.q).map(|(early, late)| late - early);
         let state = if delta_q.is_some() {
             "valid"
-        } else if windows.iter().any(|w| w.n_usable_positions < MIN_CHANNELS) {
+        } else if early.n_usable_positions < MIN_CHANNELS || late.n_usable_positions < MIN_CHANNELS
+        {
             "unavailable"
         } else {
             "suppressed"
         };
-        let [early, late] = windows;
         planes.insert(
             plane.into(),
             InjectionPlane {
@@ -333,6 +319,116 @@ fn measure_with(
         mode_evidence,
         optics_table_sha256: optics.ok().map(|_| OPTICS_TABLE_SHA256.into()),
         planes,
+    }
+}
+
+fn early_trajectory_with(
+    input: &SpillInput,
+    evidence: Evidence<'_>,
+    optics: Result<&Optics, &str>,
+) -> EarlyTuneTrajectory {
+    PLANES
+        .into_iter()
+        .map(|(plane, band)| {
+            let fit = window_fitter(input, evidence, optics, plane, band, false);
+            let points = (EARLY_START..=EARLY_TUNE_MAX_TURN - LENGTH)
+                .step_by(EARLY_TUNE_STEP_TURNS)
+                .map(fit)
+                .map(|window| EarlyTunePoint {
+                    turn_start_1: window.turn_start_1,
+                    turn_stop_1: window.turn_stop_1,
+                    q: window.q,
+                    reasons: window.reasons,
+                })
+                .collect();
+            (plane.into(), points)
+        })
+        .collect()
+}
+
+fn window_fitter<'a>(
+    input: &'a SpillInput,
+    evidence: Evidence<'a>,
+    optics: Result<&'a Optics, &'a str>,
+    plane: &'static str,
+    band: (f64, f64),
+    keep_unsupported_candidates: bool,
+) -> impl Fn(usize) -> InjectionWindow + 'a {
+    let mut seen = BTreeSet::new();
+    let mut excluded = 0;
+    let traces: Vec<_> = input
+        .traces
+        .iter()
+        .filter(|trace| trace.plane == plane)
+        .filter(|trace| {
+            let eligible = match evidence {
+                Evidence::Live(modes) => {
+                    !input.synthetic
+                        && modes.is_some_and(|m| {
+                            m.global.qualified
+                                && m.digitizers
+                                    .get(&trace.digitizer)
+                                    .is_some_and(|board| board.qualified)
+                        })
+                }
+                Evidence::Archive(_) => true,
+            };
+            if !eligible {
+                excluded += 1;
+            }
+            eligible
+        })
+        .collect();
+    let duplicate = traces.iter().any(|t| !seen.insert(&t.id));
+
+    move |start| {
+        let covered = evidence.covers(start);
+        // The fixed ΔQ readout keeps candidate diagnostics outside the archive
+        // gate. The rolling display only needs an explicit gap there.
+        if !covered && !keep_unsupported_candidates {
+            let mut window = InjectionWindow::new(start);
+            window.reasons.push(ARCHIVE_COVERAGE_GAP.into());
+            return window;
+        }
+        let mut window = match optics {
+            Ok(lattice) => evaluate(&traces, plane, band, start, evidence, lattice),
+            Err(reason) => {
+                let mut window = InjectionWindow::new(start);
+                window.reasons.push(reason.into());
+                window
+            }
+        };
+        window.n_unqualified_mode = excluded;
+        if let Evidence::Live(modes) = evidence {
+            match modes {
+                None => window.reasons.push("missing_mode_evidence".into()),
+                Some(modes) if !modes.global.qualified => {
+                    window.reasons.push("unqualified_global_mode".into())
+                }
+                Some(_)
+                    if !input.synthetic
+                        && excluded > 0
+                        && (window.n_channels < MIN_CHANNELS
+                            || window.n_digitizers < MIN_DIGITIZERS) =>
+                {
+                    window.reasons.push("unqualified_digitizer_mode".into())
+                }
+                Some(_) => {}
+            }
+        }
+        if input.synthetic {
+            window.reasons.push("synthetic_or_unqualified_mode".into());
+        }
+        if duplicate {
+            window.reasons.push("duplicate_bpm".into());
+        }
+        if !covered {
+            window.reasons.push(ARCHIVE_COVERAGE_GAP.into());
+        }
+        if window.reasons.is_empty() {
+            window.q = window.candidate_q;
+        }
+        window
     }
 }
 
@@ -553,7 +649,7 @@ fn evaluate(
     if let Some((spatial, mirror)) = spatial_overlap(&members, q) {
         w.spatial_overlap = Some(spatial);
         w.mirror_overlap = Some(mirror);
-        if spatial < 0.80 {
+        if spatial < MIN_LATTICE_OVERLAP {
             w.reasons.push("low_spatial_overlap".into());
         }
         if spatial - mirror < 0.10 {

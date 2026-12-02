@@ -34,6 +34,7 @@ const DESCRIPTOR: &[u8] = tonic::include_file_descriptor_set!("tune_history_desc
 enum CaptureKind {
     Saved,
     Archive,
+    RecentInjections,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +43,9 @@ struct ListRequest {
     limit: Option<usize>,
     before: Option<Cursor>,
     before_ms: Option<u64>,
+    #[serde(default)]
+    orbit: super::recent::OrbitSlice,
+    known_revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +156,43 @@ impl HistoryQuery {
 impl Query for HistoryQuery {
     async fn tune_capture_list(&self, rpc: Request<QueryRequest>) -> Reply {
         let query: ListRequest = request(rpc)?;
+        if matches!(query.kind, CaptureKind::RecentInjections) {
+            let limit = query.limit.unwrap_or(20);
+            if !(1..=super::recent::CAPACITY).contains(&limit)
+                || query.before.is_some()
+                || query.before_ms.is_some()
+            {
+                return Err(Status::invalid_argument(
+                    "Recent injections requires a limit from 1 through 200 and no date cursor",
+                ));
+            }
+            let dir = self.state_dir.clone();
+            return self
+                .io(move || {
+                    match super::recent::read(
+                        &dir,
+                        limit,
+                        query.orbit,
+                        query.known_revision.as_deref(),
+                    ) {
+                        Ok(super::recent::Read::Unchanged(revision)) => reply(
+                            json!({"status":"unchanged","revision":revision}),
+                            String::new(),
+                        ),
+                        Ok(super::recent::Read::Page(page)) => {
+                            let json = serde_json::to_string(&page).map_err(|_| {
+                                Status::internal("Could not encode injection history")
+                            })?;
+                            reply(json!({"status":"ok","revision":page.revision}), json)
+                        }
+                        Err(error) => {
+                            eprintln!("Recent injection history unavailable: {error:#}");
+                            status("unavailable", "Recent injection history could not be read")
+                        }
+                    }
+                })
+                .await;
+        }
         let limit = query.limit.unwrap_or(PAGE_SIZE);
         if !(1..=PAGE_SIZE).contains(&limit) {
             return Err(Status::invalid_argument("Page size must be 1 through 50"));
@@ -160,6 +201,7 @@ impl Query for HistoryQuery {
         let replay = self.replay.clone();
         self.io(move || {
             let page = match query.kind {
+                CaptureKind::RecentInjections => unreachable!(),
                 CaptureKind::Saved => history::list(
                     &state_dir, query.before.as_ref(), limit, query.before_ms,
                 ).map(|page| json!({"status": "ok", "entries": page.captures, "next": page.next_cursor})),
@@ -215,6 +257,9 @@ impl Query for HistoryQuery {
         let state_dir = self.state_dir.clone();
         self.io(move || {
             let outcome = match query.kind {
+                CaptureKind::RecentInjections => {
+                    return status("invalid", "Recent injections is a list query");
+                }
                 CaptureKind::Archive => {
                     replay.request(ReplaySource::Archive(&query.id), query.spec)
                 }
@@ -306,6 +351,84 @@ mod tests {
         Request::new(QueryRequest {
             request_json: value.to_string(),
         })
+    }
+
+    #[test]
+    fn recent_history_cold_start_revision_and_supported_ranges() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = HistoryQuery {
+            state_dir: dir.path().to_owned(),
+            replay: None,
+            io_slots: Arc::new(Semaphore::new(1)),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(async {
+                let mut request =
+                    json!({"version":1,"kind":"recent_injections","limit":200,"orbit":465});
+                let first = service
+                    .tune_capture_list(rpc(request.clone()))
+                    .await?
+                    .into_inner();
+                let page: Value = serde_json::from_str(&first.result_json)?;
+                assert_eq!(page["shots"], json!([]));
+                assert_eq!(page["bpms"], json!({"H":[],"V":[]}));
+                request["known_revision"] = page["revision"].clone();
+                let next = service
+                    .tune_capture_list(rpc(request.clone()))
+                    .await?
+                    .into_inner();
+                assert!(next.result_json.is_empty());
+                assert_eq!(
+                    serde_json::from_str::<Value>(&next.meta_json)?["status"],
+                    "unchanged"
+                );
+                request["orbit"] = json!("early");
+                let next = service
+                    .tune_capture_list(rpc(request.clone()))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&next.meta_json)?["status"],
+                    "ok"
+                );
+                request["orbit"] = json!({"start":2,"end":512});
+                let range: Value = serde_json::from_str(
+                    &service
+                        .tune_capture_list(rpc(request.clone()))
+                        .await?
+                        .into_inner()
+                        .result_json,
+                )?;
+                assert_ne!(request["known_revision"], range["revision"]);
+                request["known_revision"] = range["revision"].clone();
+                let next = service
+                    .tune_capture_list(rpc(request.clone()))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&next.meta_json)?["status"],
+                    "unchanged"
+                );
+                for (field, invalid) in [
+                    ("limit", json!(0)),
+                    ("limit", json!(201)),
+                    ("orbit", json!(466)),
+                    ("orbit", json!(1)),
+                    ("orbit", json!("average")),
+                    ("orbit", json!({"start":1,"end":512})),
+                    ("orbit", json!({"start":512,"end":511})),
+                    ("orbit", json!({"start":2,"end":1001})),
+                    ("orbit", json!({"start":2})),
+                ] {
+                    let mut bad = request.clone();
+                    bad[field] = invalid;
+                    let error = service.tune_capture_list(rpc(bad)).await.unwrap_err();
+                    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                }
+                assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+                Ok::<_, anyhow::Error>(())
+            })
     }
 
     #[test]

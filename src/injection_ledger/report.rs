@@ -161,6 +161,8 @@ fn contributors_match(p: &Value, q: &Value, cap: &Value) -> bool {
     })
 }
 fn valid_plane(p: &Value, plane: &str, cap: &Value) -> bool {
+    use tbt_monitor::tune::injection::{ALGORITHM, LEGACY_ALGORITHM};
+
     let inj = &p["injection"];
     let q = &inj["planes"][plane];
     let fresh_at_publication = p["published_at_ms"]
@@ -171,7 +173,7 @@ fn valid_plane(p: &Value, plane: &str, cap: &Value) -> bool {
         .is_some_and(|(age, limit)| age >= 0 && age <= limit);
     p["synthetic"] == false
         && fresh_at_publication
-        && p["algorithm"] == tbt_monitor::tune::injection::ALGORITHM
+        && matches!(p["algorithm"].as_str(), Some(ALGORITHM | LEGACY_ALGORITHM))
         && inj["schema_version"] == 1
         && inj["algorithm"] == p["algorithm"]
         && inj["acquisition_id"] == p["acquisition_id"]
@@ -349,6 +351,7 @@ pub fn build(c: &Connection, start: i64, count: usize, as_of: i64) -> Result<Val
             let planes = &p["injection"]["planes"];
             candidates.push(json!({
                 "identity":p["publication_identity"], "acquisition_id":id,"kind":p["result_kind"],
+                "algorithm":p["algorithm"],
                 "source_ms":p["source_time_ms"],"capture_ms":p["captured_at_ms"],
                 "process_ms":p["processed_at_ms"],"publish_ms":first,"pva_received_ms":pva,
                 "client_rendered_ms":render,"w5_frame_flush_ms":w5_stamp,"web_frame_flush_ms":web_stamp,
@@ -552,7 +555,13 @@ pub fn build(c: &Connection, start: i64, count: usize, as_of: i64) -> Result<Val
                     .entry(format!("{stage}_before_next_{verdict}"))
                     .or_default() += 1;
             }
-            plane_metrics.insert(plane,json!({"first_usable_publication_ms":published,"first_usable_frame_flush_ms":rendered}));
+            plane_metrics.insert(
+                plane,
+                json!({
+                    "first_usable_publication_ms":published, "first_usable_frame_flush_ms":rendered,
+                    "algorithm":best.get(plane).map(|p| &p["algorithm"])
+                }),
+            );
         }
         for (key, yes) in [
             ("observed", true),

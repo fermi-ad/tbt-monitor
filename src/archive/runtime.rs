@@ -181,7 +181,7 @@ fn cursor_key(source: &Source) -> String {
     format!("{}|{}", endpoint(source), source.position_key)
 }
 
-fn board_number(digitizer: &str) -> Result<u32> {
+pub(crate) fn board_number(digitizer: &str) -> Result<u32> {
     let number: u32 = digitizer
         .strip_prefix("digit")
         .ok_or_else(|| anyhow!("digitizer must be digitNN: {digitizer}"))?
@@ -210,7 +210,7 @@ fn bpm_ip(source: &Source) -> String {
     )
 }
 
-fn channel_matches_board(number: u32, plane: &str, channel: u32) -> bool {
+pub(crate) fn channel_matches_board(number: u32, plane: &str, channel: u32) -> bool {
     let house = number / 10;
     let offset = if house % 2 == 0 {
         4 - number % 10
