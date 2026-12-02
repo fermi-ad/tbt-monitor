@@ -1,13 +1,6 @@
 # syntax=docker/dockerfile:1.7
 ARG RUST_VERSION=1.88
 
-FROM rust:${RUST_VERSION}-bookworm AS app
-WORKDIR /build
-COPY tune-tui/ ./
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --release --locked --bin tune-tui \
- && install -D -m755 -s target/release/tune-tui /app/tune-tui
-
 FROM debian:bookworm-slim AS pva
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates git libevent-dev libreadline-dev libtirpc-dev perl \
@@ -27,16 +20,36 @@ RUN install -D -m755 -s "$EPICS_PVXS/bin/$EPICS_HOST_ARCH/pvxcall" /pva/usr/loca
  && install -D -m644 "$EPICS_BASE/LICENSE" /pva/usr/share/doc/tune-tui/LICENSE.epics-base \
  && install -D -m644 "$EPICS_PVXS/LICENSE" /pva/usr/share/doc/tune-tui/LICENSE.pvxs
 
+FROM rust:${RUST_VERSION}-bookworm AS app
+RUN apt-get update && apt-get install -y --no-install-recommends libevent-dev \
+    && rm -rf /var/lib/apt/lists/*
+ENV EPICS_BASE=/opt/epics-base EPICS_PVXS=/opt/pvxs EPICS_HOST_ARCH=linux-x86_64 \
+    EPICS_PVXS_LIBEVENT=/usr \
+    LD_LIBRARY_PATH=/opt/pvxs/lib/linux-x86_64:/opt/epics-base/lib/linux-x86_64
+COPY --from=pva /opt/epics-base/include/ /opt/epics-base/include/
+COPY --from=pva /opt/epics-base/lib/linux-x86_64/ /opt/epics-base/lib/linux-x86_64/
+COPY --from=pva /opt/pvxs/include/ /opt/pvxs/include/
+COPY --from=pva /opt/pvxs/lib/linux-x86_64/ /opt/pvxs/lib/linux-x86_64/
+WORKDIR /build
+COPY tune-tui/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked --bin tune-tui \
+ && install -D -m755 -s target/release/tune-tui /app/tune-tui
+
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libevent-2.1-7 libevent-pthreads-2.1-7 libreadline8 libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /config /session
+    && mkdir -p /config /exports /session
 COPY --from=pva /pva/ /
 COPY --from=app /app/tune-tui /usr/local/bin/tune-tui
 COPY LICENSE /usr/share/doc/tune-tui/LICENSE
+COPY tune-tui/vendor/README.md /usr/share/doc/tune-tui/THIRD_PARTY_SOURCE.md
+COPY tune-tui/vendor/tui-kit/LICENSE /usr/share/doc/tune-tui/LICENSE.tui-kit
+COPY tune-tui/vendor/tui-kit/vendor/pvxs-sys/LICENSE /usr/share/doc/tune-tui/LICENSE.pvxs-sys
+COPY tune-tui/vendor/tui-kit/crates/tui-gfx/assets/fonts/DejaVu-LICENSE /usr/share/doc/tune-tui/LICENSE.dejavu
 RUN ldconfig \
- && ldd /usr/local/bin/pvxcall /usr/local/bin/pvxget > /tmp/pva-links \
+ && ldd /usr/local/bin/tune-tui /usr/local/bin/pvxcall /usr/local/bin/pvxget > /tmp/pva-links \
  && ! grep -q 'not found' /tmp/pva-links \
  && rm /tmp/pva-links \
  && /usr/local/bin/tune-tui --help > /dev/null
@@ -51,7 +64,9 @@ LABEL org.opencontainers.image.title="Delivery Ring tune and orbit" \
 ENV PATH=/usr/local/bin:/usr/bin:/bin \
     HOME=/session TMPDIR=/session \
     TUNE_TUI_PREFS_FILE=/config/preferences.json \
+    TUNE_TUI_EXPORT_DIR=/exports BPM_HUB_TUI_EXPORT_DIR=/exports \
     TUNE_TUI_REVISION="$VCS_REF" \
+    EPICS_PVA_NAME_SERVERS=10.200.12.21:5075 \
     EPICS_PVA_AUTO_ADDR_LIST=NO EPICS_PVA_ADDR_LIST=""
 WORKDIR /session
 ENTRYPOINT ["/usr/local/bin/tune-tui"]

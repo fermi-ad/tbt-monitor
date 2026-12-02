@@ -1,15 +1,50 @@
 [package]
 name = "tune-tui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Read-only Delivery Ring tune and orbit viewer"
+description = "Delivery Ring BPM, tune and orbit console"
 license = "BSD-3-Clause"
+
+[workspace]
+resolver = "2"
+members = ["vendor/bpm-registry", "vendor/bpm-views"]
+exclude = ["vendor/tui-kit"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+crossbeam-channel = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+epics-client = { path = "vendor/tui-kit/crates/epics-client" }
+pv-registry = { path = "vendor/tui-kit/crates/pv-registry" }
+tui-core = { path = "vendor/tui-kit/crates/tui-core" }
+tui-gfx = { path = "vendor/tui-kit/crates/tui-gfx" }
+tui-term = { path = "vendor/tui-kit/crates/tui-term" }
+test-support = { path = "vendor/tui-kit/crates/test-support" }
+base64 = "0.22"
+
+[patch.crates-io]
+pvxs-sys = { path = "vendor/tui-kit/vendor/pvxs-sys" }
 
 [dependencies]
 anyhow = "1.0"
-clap = { version = "4.5", features = ["derive"] }
-crossterm = "0.29"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+clap = { version = "=4.5.58", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
+crossterm.workspace = true
+ratatui.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+bpm-views = { path = "vendor/bpm-views" }
+bpm-registry = { path = "vendor/bpm-registry" }
+epics-client.workspace = true
+pv-registry.workspace = true
+tui-core.workspace = true
+tui-gfx.workspace = true
+tui-term.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

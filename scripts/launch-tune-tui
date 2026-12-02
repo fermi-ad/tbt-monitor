@@ -67,7 +67,7 @@ launch() (
 
     scratch=$scratch_account/tune-tui
     scratch_directory "$scratch"
-    for child in graphroot imagestore runroot libpod volumes sessions leases known home cache config data runtime state; do
+    for child in graphroot imagestore runroot libpod volumes sessions exports leases known home cache config data runtime state; do
         scratch_directory "$scratch/$child"
     done
     session=$(mktemp -d "$scratch/sessions/session.XXXXXXXXXX") || fail 'Cannot allocate scratch for this session.'
@@ -124,7 +124,11 @@ launch() (
     run_args=(run --rm --pull=never --network=host --read-only --read-only-tmpfs=false
         --cap-drop=all --security-opt=no-new-privileges --security-opt=label=disable
         --log-driver=none --http-proxy=false "--env=TERM=${TERM:-xterm-256color}"
-        "--volume=$preferences:/config:rw" "--volume=$session:/session:rw")
+        "--volume=$preferences:/config:rw" "--volume=$scratch/exports:/exports:rw"
+        "--volume=$session:/session:rw")
+    if [[ -n ${TUNE_TUI_GRAPHICS:-} ]]; then
+        run_args+=("--env=TUNE_TUI_GRAPHICS=$TUNE_TUI_GRAPHICS")
+    fi
     if [[ -t 0 && -t 1 ]]; then
         run_args+=(--interactive --tty)
     fi

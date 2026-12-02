@@ -1,0 +1,1055 @@
+//! Linac system definition + EPICS PV-name builders.
+//!
+//! **This is not LIINAC.** `SystemId::Pip2` displays as `LIINAC` and is the
+//! PIP-II superconducting linac under `SL:`. This module is the 2013 Linac BPM
+//! electronics — 15 NIM crates of Master + Slave modules — served under
+//! `L:BPM:` by the `linac-bpm` stack. The two share no PVs and no lattice.
+//!
+//! **The handoff is the EPICS PV namespace, nothing else.** The roster is
+//! GENERATED (see `scripts/gen-linac-registry.py`) from linac-bpm's
+//! `config/redis-pvxs-ioc.yaml` — the IOC configuration that determines which
+//! PVs are actually served. Deriving from it means this crate cannot build a
+//! PV name the IOC does not serve. It is deliberately NOT generated from the
+//! producer's internal lattice TSV, which can change shape independently of
+//! the PV surface.
+//!
+//! Consequently only what the namespace declares is modelled here. Per-BPM
+//! full-scale constants and linac-bpm's internal "assignment unconfirmed"
+//! flag are processing details of the adapter, absent from the namespace, and
+//! so absent here — the PVs already deliver millimetres.
+//!
+//! Human-readable companion: linac-bpm `docs/EPICS_PV_HANDOFF.md`.
+//! 15 crates, 65 modules, 129 BPM channels.
+//!
+//! **One module is one BPM location** carrying an H+V pair. 64 are clean
+//! pairs; `B400BPM4:MOD1` has only a vertical, because its horizontal
+//! `B:HPQ11` is OBSOLETE in ACNET. Hence `Option` on both planes.
+
+use crate::model::{Bpm, Digitizer, Plane, System, SystemId};
+
+const NS: &str = "L:BPM:";
+
+/// Plane from the device name, the convention `mi8.rs` and `booster.rs` use.
+/// The namespace does not declare a plane, and Linac names carry it in three
+/// positions: `BP[HV]2OT` (LEL/400 MeV pickups), `D02BP[HV]` (HEL), and
+/// `[HV]PQ6` (400 MeV quad packs).
+pub fn plane_of(name: &str) -> Plane {
+    let b = name.as_bytes();
+    let vertical = if let Some(rest) = name.strip_prefix("BP") {
+        rest.starts_with('V')
+    } else if name.ends_with("BPH") || name.ends_with("BPV") {
+        name.ends_with('V')
+    } else {
+        b.first() == Some(&b'V')
+    };
+    if vertical {
+        Plane::Vertical
+    } else {
+        Plane::Horizontal
+    }
+}
+
+/// One module: the adapter's addressable unit, and one physical BPM location.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModuleDef {
+    /// Crate hostname, e.g. `LNBP01` — 0 is the Master, 1-5 are Slaves.
+    pub crate_name: &'static str,
+    pub module: u8,
+    /// `(PV segment, ACNET device)` for each device on this module, as
+    /// declared by the namespace. Usually an H+V pair.
+    pub devices: &'static [(&'static str, &'static str)],
+    /// `LEL`, `HEL` or `400MeV`, from the location the namespace declares.
+    pub section: &'static str,
+    /// Pickup location text, straight from the PV description.
+    pub location: &'static str,
+}
+
+impl ModuleDef {
+    /// The module's BPM segments with their planes.
+    pub fn bpms(&self) -> Vec<(&'static str, Plane)> {
+        self.devices
+            .iter()
+            .map(|(s, _)| (*s, plane_of(s)))
+            .collect()
+    }
+
+    fn of_plane(&self, want: Plane) -> Option<&'static str> {
+        self.devices
+            .iter()
+            .find(|(s, _)| plane_of(s) == want)
+            .map(|(s, _)| *s)
+    }
+
+    fn acnet_of_plane(&self, want: Plane) -> Option<&'static str> {
+        self.devices
+            .iter()
+            .find(|(s, _)| plane_of(s) == want)
+            .map(|(_, a)| *a)
+    }
+
+    pub fn h(&self) -> Option<&'static str> {
+        self.of_plane(Plane::Horizontal)
+    }
+
+    pub fn v(&self) -> Option<&'static str> {
+        self.of_plane(Plane::Vertical)
+    }
+
+    pub fn h_acnet(&self) -> Option<&'static str> {
+        self.acnet_of_plane(Plane::Horizontal)
+    }
+
+    pub fn v_acnet(&self) -> Option<&'static str> {
+        self.acnet_of_plane(Plane::Vertical)
+    }
+
+    /// `MOD0` … `MOD5` — the PV segment for this module's own keys.
+    pub fn tag(&self) -> String {
+        format!("MOD{}", self.module)
+    }
+
+    /// `LNBP01:MOD0` — a stable identifier across the whole system.
+    pub fn token(&self) -> String {
+        format!("{}:MOD{}", self.crate_name, self.module)
+    }
+
+    /// `BPH2OT/BPV2OT`, or the single plane when one is absent.
+    pub fn pair_label(&self) -> String {
+        match (self.h(), self.v()) {
+            (Some(h), Some(v)) => format!("{h}/{v}"),
+            (Some(h), None) => h.to_string(),
+            (None, Some(v)) => v.to_string(),
+            (None, None) => "—".to_string(),
+        }
+    }
+
+    /// True when this module's crate/module assignment is UNCONFIRMED
+    /// against hardware (see `VERIFY_UNCONFIRMED`). An operator must not
+    /// read this module's BPM label as hardware-confirmed.
+    pub fn verify_unconfirmed(&self) -> bool {
+        VERIFY_UNCONFIRMED.contains(&(self.crate_name, self.module))
+    }
+}
+
+// >>> GENERATED by scripts/gen-linac-registry.py from the linac-bpm
+// >>> IOC's PV namespace definition (config/redis-pvxs-ioc.yaml).
+// >>> Do not hand-edit this block.
+/// Every module in beamline order. One module is one BPM location:
+/// an H+V pair, except where a plane is absent in ACNET.
+/// 15 crates, 65 modules, 129 BPM channels.
+pub const CRATES: [&str; 15] = [
+    "LNBP01", "LNBP02", "LNBP03", "LNBP04", "LNBP05", "LNBP06", "LNBP07", "LNBP08", "LNBP09",
+    "B400BPM1", "B400BPM2", "B400BPM3", "B400BPM4", "B400BPM5", "B400BPM6",
+];
+
+/// Every module in beamline order, as declared by the IOC's PV
+/// namespace. `devices` is `(PV segment, ACNET device)`; the plane is
+/// derived by `plane_of`, not carried in the namespace.
+pub const MODULES: [ModuleDef; 65] = [
+    ModuleDef {
+        crate_name: "LNBP01",
+        module: 0,
+        devices: &[("BPH2OT", "L:BPH2OT"), ("BPV2OT", "L:BPV2OT")],
+        section: "LEL",
+        location: "LEL Tank 2 out",
+    },
+    ModuleDef {
+        crate_name: "LNBP02",
+        module: 0,
+        devices: &[("BPH3IN", "L:BPH3IN"), ("BPV3IN", "L:BPV3IN")],
+        section: "LEL",
+        location: "LEL Tank 3 in",
+    },
+    ModuleDef {
+        crate_name: "LNBP02",
+        module: 1,
+        devices: &[("BPH3OT", "L:BPH3OT"), ("BPV3OT", "L:BPV3OT")],
+        section: "LEL",
+        location: "LEL Tank 3 out",
+    },
+    ModuleDef {
+        crate_name: "LNBP03",
+        module: 0,
+        devices: &[("BPH4IN", "L:BPH4IN"), ("BPV4IN", "L:BPV4IN")],
+        section: "LEL",
+        location: "LEL Tank 4 in",
+    },
+    ModuleDef {
+        crate_name: "LNBP03",
+        module: 1,
+        devices: &[("BPHNTF", "L:BPHNTF"), ("BPVNTF", "L:BPVNTF")],
+        section: "LEL",
+        location: "NTF",
+    },
+    ModuleDef {
+        crate_name: "LNBP04",
+        module: 0,
+        devices: &[("BPH5IN", "L:BPH5IN"), ("BPV5IN", "L:BPV5IN")],
+        section: "LEL",
+        location: "LEL Tank 5 in",
+    },
+    ModuleDef {
+        crate_name: "LNBP04",
+        module: 1,
+        devices: &[("BPH5OT", "L:BPH5OT"), ("BPV5OT", "L:BPV5OT")],
+        section: "LEL",
+        location: "LEL Tank 5 out",
+    },
+    ModuleDef {
+        crate_name: "LNBP05",
+        module: 0,
+        devices: &[("D02BPH", "L:D02BPH"), ("D02BPV", "L:D02BPV")],
+        section: "HEL",
+        location: "HEL transition 0-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP05",
+        module: 1,
+        devices: &[("D03BPH", "L:D03BPH"), ("D03BPV", "L:D03BPV")],
+        section: "HEL",
+        location: "HEL transition 0-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP05",
+        module: 2,
+        devices: &[("D04BPH", "L:D04BPH"), ("D04BPV", "L:D04BPV")],
+        section: "HEL",
+        location: "HEL transition 0-4",
+    },
+    ModuleDef {
+        crate_name: "LNBP05",
+        module: 3,
+        devices: &[("D11BPH", "L:D11BPH"), ("D11BPV", "L:D11BPV")],
+        section: "HEL",
+        location: "HEL module 1-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP05",
+        module: 4,
+        devices: &[("D12BPH", "L:D12BPH"), ("D12BPV", "L:D12BPV")],
+        section: "HEL",
+        location: "HEL module 1-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP05",
+        module: 5,
+        devices: &[("D13BPH", "L:D13BPH"), ("D13BPV", "L:D13BPV")],
+        section: "HEL",
+        location: "HEL module 1-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP06",
+        module: 0,
+        devices: &[("D21BPH", "L:D21BPH"), ("D21BPV", "L:D21BPV")],
+        section: "HEL",
+        location: "HEL module 2-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP06",
+        module: 1,
+        devices: &[("D22BPH", "L:D22BPH"), ("D22BPV", "L:D22BPV")],
+        section: "HEL",
+        location: "HEL module 2-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP06",
+        module: 2,
+        devices: &[("D23BPH", "L:D23BPH"), ("D23BPV", "L:D23BPV")],
+        section: "HEL",
+        location: "HEL module 2-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP06",
+        module: 3,
+        devices: &[("D31BPH", "L:D31BPH"), ("D31BPV", "L:D31BPV")],
+        section: "HEL",
+        location: "HEL module 3-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP06",
+        module: 4,
+        devices: &[("D32BPH", "L:D32BPH"), ("D32BPV", "L:D32BPV")],
+        section: "HEL",
+        location: "HEL module 3-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP06",
+        module: 5,
+        devices: &[("D33BPH", "L:D33BPH"), ("D33BPV", "L:D33BPV")],
+        section: "HEL",
+        location: "HEL module 3-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP07",
+        module: 0,
+        devices: &[("D34BPH", "L:D34BPH"), ("D34BPV", "L:D34BPV")],
+        section: "HEL",
+        location: "HEL module 3-4",
+    },
+    ModuleDef {
+        crate_name: "LNBP07",
+        module: 1,
+        devices: &[("D41BPH", "L:D41BPH"), ("D41BPV", "L:D41BPV")],
+        section: "HEL",
+        location: "HEL module 4-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP07",
+        module: 2,
+        devices: &[("D42BPH", "L:D42BPH"), ("D42BPV", "L:D42BPV")],
+        section: "HEL",
+        location: "HEL module 4-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP07",
+        module: 3,
+        devices: &[("D43BPH", "L:D43BPH"), ("D43BPV", "L:D43BPV")],
+        section: "HEL",
+        location: "HEL module 4-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP07",
+        module: 4,
+        devices: &[("D44BPH", "L:D44BPH"), ("D44BPV", "L:D44BPV")],
+        section: "HEL",
+        location: "HEL module 4-4",
+    },
+    ModuleDef {
+        crate_name: "LNBP08",
+        module: 0,
+        devices: &[("D51BPH", "L:D51BPH"), ("D51BPV", "L:D51BPV")],
+        section: "HEL",
+        location: "HEL module 5-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP08",
+        module: 1,
+        devices: &[("D52BPH", "L:D52BPH"), ("D52BPV", "L:D52BPV")],
+        section: "HEL",
+        location: "HEL module 5-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP08",
+        module: 2,
+        devices: &[("D53BPH", "L:D53BPH"), ("D53BPV", "L:D53BPV")],
+        section: "HEL",
+        location: "HEL module 5-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP08",
+        module: 3,
+        devices: &[("D54BPH", "L:D54BPH"), ("D54BPV", "L:D54BPV")],
+        section: "HEL",
+        location: "HEL module 5-4",
+    },
+    ModuleDef {
+        crate_name: "LNBP08",
+        module: 4,
+        devices: &[("D61BPH", "L:D61BPH"), ("D61BPV", "L:D61BPV")],
+        section: "HEL",
+        location: "HEL module 6-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP08",
+        module: 5,
+        devices: &[("D62BPH", "L:D62BPH"), ("D62BPV", "L:D62BPV")],
+        section: "HEL",
+        location: "HEL module 6-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP09",
+        module: 0,
+        devices: &[("D63BPH", "L:D63BPH"), ("D63BPV", "L:D63BPV")],
+        section: "HEL",
+        location: "HEL module 6-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP09",
+        module: 1,
+        devices: &[("D64BPH", "L:D64BPH"), ("D64BPV", "L:D64BPV")],
+        section: "HEL",
+        location: "HEL module 6-4",
+    },
+    ModuleDef {
+        crate_name: "LNBP09",
+        module: 2,
+        devices: &[("D71BPH", "L:D71BPH"), ("D71BPV", "L:D71BPV")],
+        section: "HEL",
+        location: "HEL module 7-1",
+    },
+    ModuleDef {
+        crate_name: "LNBP09",
+        module: 3,
+        devices: &[("D72BPH", "L:D72BPH"), ("D72BPV", "L:D72BPV")],
+        section: "HEL",
+        location: "HEL module 7-2",
+    },
+    ModuleDef {
+        crate_name: "LNBP09",
+        module: 4,
+        devices: &[("D73BPH", "L:D73BPH"), ("D73BPV", "L:D73BPV")],
+        section: "HEL",
+        location: "HEL module 7-3",
+    },
+    ModuleDef {
+        crate_name: "LNBP09",
+        module: 5,
+        devices: &[("D74BPH", "L:D74BPH"), ("D74BPV", "L:D74BPV")],
+        section: "400MeV",
+        location: "400 MeV straight, 7-4",
+    },
+    ModuleDef {
+        crate_name: "B400BPM1",
+        module: 5,
+        devices: &[("BPH201", "L:BPH201"), ("BPV201", "L:BPV201")],
+        section: "400MeV",
+        location: "400 MeV straight, BP201",
+    },
+    ModuleDef {
+        crate_name: "B400BPM1",
+        module: 2,
+        devices: &[("BPH202", "L:BPH202"), ("BPV202", "L:BPV202")],
+        section: "400MeV",
+        location: "400 MeV before spect, BP202",
+    },
+    ModuleDef {
+        crate_name: "B400BPM1",
+        module: 1,
+        devices: &[("BPH203", "L:BPH203"), ("BPV203", "L:BPV203")],
+        section: "400MeV",
+        location: "400 MeV beyond spect, BP203",
+    },
+    ModuleDef {
+        crate_name: "B400BPM1",
+        module: 0,
+        devices: &[("BPH204", "L:BPH204"), ("BPV204", "L:BPV204")],
+        section: "400MeV",
+        location: "400 MeV momentum, BP204",
+    },
+    ModuleDef {
+        crate_name: "B400BPM2",
+        module: 0,
+        devices: &[("HPQ1", "B:HPQ1"), ("VPQ1", "B:VPQ1")],
+        section: "400MeV",
+        location: "400 MeV line, Q1",
+    },
+    ModuleDef {
+        crate_name: "B400BPM2",
+        module: 1,
+        devices: &[("HPQ2", "B:HPQ2"), ("VPQ2", "B:VPQ2")],
+        section: "400MeV",
+        location: "400 MeV line, Q2",
+    },
+    ModuleDef {
+        crate_name: "B400BPM2",
+        module: 2,
+        devices: &[("HPQ3", "B:HPQ3"), ("VPQ3", "B:VPQ3")],
+        section: "400MeV",
+        location: "400 MeV line, Q3",
+    },
+    ModuleDef {
+        crate_name: "B400BPM2",
+        module: 3,
+        devices: &[("HPQ4", "B:HPQ4"), ("VPQ4", "B:VPQ4")],
+        section: "400MeV",
+        location: "400 MeV line, Q4",
+    },
+    ModuleDef {
+        crate_name: "B400BPM2",
+        module: 4,
+        devices: &[("HPQ5", "B:HPQ5"), ("VPQ5", "B:VPQ5")],
+        section: "400MeV",
+        location: "400 MeV line, Q5",
+    },
+    ModuleDef {
+        crate_name: "B400BPM2",
+        module: 5,
+        devices: &[("HPLAM", "B:HPLAM"), ("VPLAM", "B:VPLAM")],
+        section: "400MeV",
+        location: "400 MeV to Booster, Lambertson",
+    },
+    ModuleDef {
+        crate_name: "B400BPM3",
+        module: 0,
+        devices: &[("HPQ6", "B:HPQ6"), ("VPQ6", "B:VPQ6")],
+        section: "400MeV",
+        location: "400 MeV line, Q6",
+    },
+    ModuleDef {
+        crate_name: "B400BPM3",
+        module: 1,
+        devices: &[("HPQ7", "B:HPQ7"), ("VPQ7", "B:VPQ7")],
+        section: "400MeV",
+        location: "400 MeV line, Q7",
+    },
+    ModuleDef {
+        crate_name: "B400BPM3",
+        module: 2,
+        devices: &[("HPQ8", "B:HPQ8"), ("VPQ8", "B:VPQ8")],
+        section: "400MeV",
+        location: "400 MeV line, Q8",
+    },
+    ModuleDef {
+        crate_name: "B400BPM3",
+        module: 3,
+        devices: &[("HPQ9", "B:HPQ9"), ("VPQ9", "B:VPQ9")],
+        section: "400MeV",
+        location: "400 MeV line, Q9",
+    },
+    ModuleDef {
+        crate_name: "B400BPM4",
+        module: 0,
+        devices: &[("HPQ10", "B:HPQ10"), ("VPQ10", "B:VPQ10")],
+        section: "400MeV",
+        location: "400 MeV line, Q10",
+    },
+    ModuleDef {
+        crate_name: "B400BPM4",
+        module: 1,
+        devices: &[("VPQ11", "B:VPQ11")],
+        section: "400MeV",
+        location: "400 MeV to Booster, Q11",
+    },
+    ModuleDef {
+        crate_name: "B400BPM4",
+        module: 2,
+        devices: &[("HPQ12", "B:HPQ12"), ("VPQ12", "B:VPQ12")],
+        section: "400MeV",
+        location: "400 MeV line, Q12",
+    },
+    ModuleDef {
+        crate_name: "B400BPM4",
+        module: 3,
+        devices: &[("HPQ13", "B:HPQ13"), ("VPQ13", "B:VPQ13")],
+        section: "400MeV",
+        location: "400 MeV line, Q13",
+    },
+    ModuleDef {
+        crate_name: "B400BPM4",
+        module: 4,
+        devices: &[("HPDEB", "B:HPDEB"), ("VPDEB", "B:VPDEB")],
+        section: "400MeV",
+        location: "400 MeV to Booster, debuncher",
+    },
+    ModuleDef {
+        crate_name: "B400BPM5",
+        module: 0,
+        devices: &[("HPQ14", "B:HPQ14"), ("VPQ14", "B:VPQ14")],
+        section: "400MeV",
+        location: "400 MeV to Booster, Q14",
+    },
+    ModuleDef {
+        crate_name: "B400BPM5",
+        module: 1,
+        devices: &[("HPQ15", "B:HPQ15"), ("VPQ15", "B:VPQ15")],
+        section: "400MeV",
+        location: "400 MeV line, Q15",
+    },
+    ModuleDef {
+        crate_name: "B400BPM5",
+        module: 2,
+        devices: &[("HPQ16", "B:HPQ16"), ("VPQ16", "B:VPQ16")],
+        section: "400MeV",
+        location: "400 MeV line, Q16",
+    },
+    ModuleDef {
+        crate_name: "B400BPM5",
+        module: 3,
+        devices: &[("HPQ17", "B:HPQ17"), ("VPQ17", "B:VPQ17")],
+        section: "400MeV",
+        location: "400 MeV line, Q17",
+    },
+    ModuleDef {
+        crate_name: "B400BPM6",
+        module: 0,
+        devices: &[("HPFOIL", "B:HPFOIL"), ("VPFOIL", "B:VPFOIL")],
+        section: "400MeV",
+        location: "400 MeV to Booster, foil",
+    },
+    ModuleDef {
+        crate_name: "B400BPM6",
+        module: 1,
+        devices: &[("HPL1D", "B:HPL1D"), ("VPL1D", "B:VPL1D")],
+        section: "400MeV",
+        location: "400 MeV to Booster, L1 down",
+    },
+    ModuleDef {
+        crate_name: "B400BPM6",
+        module: 2,
+        devices: &[("HPL1U", "B:HPL1U"), ("VPL1U", "B:VPL1U")],
+        section: "400MeV",
+        location: "400 MeV to Booster, L1 up",
+    },
+    ModuleDef {
+        crate_name: "B400BPM6",
+        module: 3,
+        devices: &[("HPS01", "B:HPS01"), ("VPS01", "B:VPS01")],
+        section: "400MeV",
+        location: "400 MeV to Booster, S01",
+    },
+    ModuleDef {
+        crate_name: "B400BPM6",
+        module: 4,
+        devices: &[("HPS24", "B:HPS24"), ("VPS24", "B:VPS24")],
+        section: "400MeV",
+        location: "400 MeV to Booster, S24",
+    },
+    ModuleDef {
+        crate_name: "B400BPM6",
+        module: 5,
+        devices: &[("HPINJ", "B:HPINJ"), ("VPINJ", "B:VPINJ")],
+        section: "400MeV",
+        location: "400 MeV to Booster, injection",
+    },
+];
+
+/// BPM channels the namespace declares.
+pub const BPM_CHANNELS: usize = 129;
+
+/// Leaves the namespace serves under EVERY `MOD<n>:`. The
+/// hand-maintained tables below the GENERATED block are checked
+/// against these, so a leaf that linac-bpm drops fails the build
+/// here rather than silently becoming a dead subscription.
+pub const SERVED_MODULE_LEAVES: [&str; 13] = [
+    "FLASH",
+    "FW_VERSION",
+    "REGISTERS_RAW",
+    "REG_POKE:ADDR",
+    "REG_POKE:VALUE",
+    "RESPONDING",
+    "SDAQ:COUNTDOWN",
+    "SDAQ:ENABLE",
+    "SDAQ:RESET",
+    "SDAQ:TOD_SYNC",
+    "SDAQ:TOD_UDP",
+    "SDAQ:TRIG",
+    "SDAQ:TRIG_COUNT",
+];
+
+/// Leaves the namespace serves under EVERY BPM.
+pub const SERVED_BPM_LEAVES: [&str; 7] = [
+    "POSITION",
+    "RAW",
+    "WF:MAG",
+    "WF:PHASE",
+    "WF:TIMESTAMP",
+    "WF:X",
+    "WF:Y",
+];
+
+/// Leaves the namespace serves under `L:BPM:ORBIT:`.
+pub const SERVED_ORBIT_LEAVES: [&str; 13] = [
+    "AGREED",
+    "ARM",
+    "ARM_STATUS",
+    "CONTROLLER:HEARTBEAT",
+    "CONTROLLER:STATUS",
+    "CYCLE",
+    "DISAGREED",
+    "H",
+    "SDAQ_STATE",
+    "TOD",
+    "TRIG_COUNT_AGREED",
+    "V",
+    "VALID",
+];
+// <<< GENERATED
+
+/// Modules whose crate/module assignment is UNCONFIRMED against hardware.
+///
+/// Hand-maintained, NOT generated: linac-bpm's `docs/EPICS_PV_HANDOFF.md`
+/// #9 and `docs/LINAC_BPM_PV_MAP.md` record that 25 of 129 channels (these
+/// 13 modules) had their crate/module assignment reconstructed from a
+/// partly garbled 2013 source table and have never been confirmed against
+/// hardware. That fact lives only in linac-bpm's internal lattice config —
+/// it is not declared anywhere in the EPICS namespace
+/// (`config/redis-pvxs-ioc.yaml`) this crate is generated from, so
+/// `scripts/gen-linac-registry.py` cannot derive it and this list must be
+/// updated by hand if linac-bpm's hardware survey changes it.
+///
+/// This is a DIFFERENT unconfirmed-ness from the module<->BPM positional
+/// pairing `gen-linac-registry.py` infers for every module (see its
+/// docstring): that pairing has no independent check at all. This list is
+/// the one piece of independent, named evidence that a subset of pairings
+/// are specifically suspect.
+pub const VERIFY_UNCONFIRMED: [(&str, u8); 13] = [
+    ("LNBP03", 1),
+    ("LNBP06", 5),
+    ("B400BPM1", 0),
+    ("B400BPM1", 1),
+    ("B400BPM1", 2),
+    ("B400BPM1", 5),
+    ("B400BPM2", 5),
+    ("B400BPM4", 1),
+    ("B400BPM4", 4),
+    ("B400BPM5", 0),
+    ("B400BPM6", 3),
+    ("B400BPM6", 4),
+    ("B400BPM6", 5),
+];
+
+/// The modules belonging to one crate, in module order.
+pub fn crate_modules(crate_name: &str) -> Vec<&'static ModuleDef> {
+    MODULES
+        .iter()
+        .filter(|m| m.crate_name == crate_name)
+        .collect()
+}
+
+/// The crate that serves a BPM segment. Segments are unique system-wide.
+pub fn crate_of(bpm: &str) -> Option<&'static str> {
+    MODULES
+        .iter()
+        .find(|m| m.devices.iter().any(|(s, _)| *s == bpm))
+        .map(|m| m.crate_name)
+}
+
+/// The module that serves a BPM segment.
+pub fn module_of(bpm: &str) -> Option<&'static ModuleDef> {
+    MODULES
+        .iter()
+        .find(|m| m.devices.iter().any(|(s, _)| *s == bpm))
+}
+
+/// Full ACNET device name for a BPM segment, e.g. `BPH2OT` -> `L:BPH2OT`.
+pub fn acnet_of(bpm: &str) -> Option<&'static str> {
+    MODULES
+        .iter()
+        .find_map(|m| m.devices.iter().find(|(s, _)| *s == bpm).map(|(_, a)| *a))
+}
+
+pub fn linac_system() -> System {
+    let digitizers = CRATES
+        .iter()
+        .map(|c| {
+            let bpms = crate_modules(c)
+                .iter()
+                .flat_map(|m| m.bpms())
+                .map(|(name, plane)| Bpm {
+                    name: name.to_string(),
+                    plane,
+                })
+                .collect();
+            Digitizer {
+                name: c.to_string(),
+                pv_prefix: format!("{NS}{c}"),
+                bpms,
+            }
+        })
+        .collect();
+    System {
+        id: SystemId::Linac,
+        digitizers,
+    }
+}
+
+/// Per-BPM waveform fields: `(pv_leaf, display_label, unit)`.
+/// These replace LINBPM's eight-slot `L:BPMWFn` multiplexer — every BPM
+/// publishes all four continuously.
+pub const WAVEFORM_FIELDS: [(&str, &str, &str); 4] = [
+    ("WF:X", "X waveform", "mm"),
+    ("WF:Y", "Y waveform", "mm"),
+    ("WF:MAG", "Magnitude", "counts"),
+    ("WF:PHASE", "Phase", "counts"),
+];
+
+/// Per-module readouts shown in the selected-module pane.
+///
+/// No CALTONE: linac-bpm removed it from the namespace because there is no
+/// cal-tone command in the OAC source and the register is unknown, so the
+/// adapter could only ever refuse the write -- and a refusal latches the
+/// sticky WRITE_REJECTED bit, which reads as a broken write path.
+pub const MODULE_READOUTS: [(&str, &str); 4] = [
+    ("RESPONDING", "module answering"),
+    ("FW_VERSION", "firmware version"),
+    ("SDAQ:TRIG_COUNT", "sync-DAQ triggers counted"),
+    ("REGISTERS_RAW", "raw register block"),
+];
+
+/// Sync-DAQ leaves that accept a put, in pane order.
+pub const SDAQ_SETTABLES: [(&str, &str); 4] = [
+    ("SDAQ:RESET", "reset event"),
+    ("SDAQ:TRIG", "trigger event"),
+    ("SDAQ:COUNTDOWN", "triggers to skip"),
+    ("SDAQ:ENABLE", "1 en · 2 TOD · 3 trig · 4 latched"),
+];
+
+/// Orbit-namespace fields the Linac dashboard reads. Checked against
+/// `SERVED_ORBIT_LEAVES` so a rename in linac-bpm cannot leave a dead
+/// subscription behind.
+pub const ORBIT_FIELDS: [&str; 9] = [
+    "H",
+    "V",
+    "VALID",
+    "CYCLE",
+    "AGREED",
+    "DISAGREED",
+    "TRIG_COUNT_AGREED",
+    "SDAQ_STATE",
+    "ARM",
+];
+
+pub struct LinacPv;
+
+impl LinacPv {
+    /// `L:BPM:LNBP01:BPH2OT:POSITION`
+    pub fn bpm(crate_name: &str, bpm: &str, field: &str) -> String {
+        format!("{NS}{crate_name}:{bpm}:{field}")
+    }
+
+    /// `L:BPM:LNBP01:MOD0:RESPONDING`
+    pub fn module(crate_name: &str, module: u8, field: &str) -> String {
+        format!("{NS}{crate_name}:MOD{module}:{field}")
+    }
+
+    /// `L:BPM:LNBP01:CONTROLLER:STATUS`
+    pub fn telemetry(crate_name: &str, which: &str) -> String {
+        format!("{NS}{crate_name}:CONTROLLER:{which}")
+    }
+
+    /// `L:BPM:ORBIT:H` — the CORRELATED orbit published by
+    /// `linac-orbit-server`, not the per-crate positions.
+    ///
+    /// The distinction matters: the per-BPM `POSITION` PVs are sampled by 15
+    /// independent adapter processes on their own clocks, so an "orbit" built
+    /// from them is smeared across beam pulses. These arrays hold only the
+    /// locations that captured the SAME machine cycle, with `VALID` marking
+    /// which, and `CYCLE`/`TOD` naming the pulse.
+    pub fn orbit(field: &str) -> String {
+        format!("{NS}ORBIT:{field}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roster_counts_match_the_deployed_ioc() {
+        assert_eq!(CRATES.len(), 15);
+        assert_eq!(MODULES.len(), 65);
+        assert_eq!(BPM_CHANNELS, 129);
+        let counted: usize = MODULES.iter().map(|m| m.bpms().len()).sum();
+        assert_eq!(counted, BPM_CHANNELS);
+        assert_eq!(linac_system().bpm_count(), 129);
+    }
+
+    #[test]
+    fn one_module_is_one_bpm_location() {
+        // 64 clean H+V pairs; B400BPM4:MOD1 is vertical-only because its
+        // horizontal B:HPQ11 is OBSOLETE in ACNET.
+        let pairs = MODULES.iter().filter(|m| m.bpms().len() == 2).count();
+        let singles: Vec<_> = MODULES.iter().filter(|m| m.bpms().len() == 1).collect();
+        assert_eq!(pairs, 64);
+        assert_eq!(singles.len(), 1);
+        assert_eq!(singles[0].token(), "B400BPM4:MOD1");
+        assert_eq!(singles[0].h(), None);
+        assert_eq!(singles[0].v(), Some("VPQ11"));
+    }
+
+    #[test]
+    fn pv_builders_match_the_deployed_names() {
+        assert_eq!(
+            LinacPv::bpm("LNBP01", "BPH2OT", "POSITION"),
+            "L:BPM:LNBP01:BPH2OT:POSITION"
+        );
+        assert_eq!(
+            LinacPv::bpm("LNBP01", "BPH2OT", "WF:X"),
+            "L:BPM:LNBP01:BPH2OT:WF:X"
+        );
+        assert_eq!(
+            LinacPv::module("LNBP01", 0, "RESPONDING"),
+            "L:BPM:LNBP01:MOD0:RESPONDING"
+        );
+        assert_eq!(
+            LinacPv::module("B400BPM6", 5, "SDAQ:ENABLE"),
+            "L:BPM:B400BPM6:MOD5:SDAQ:ENABLE"
+        );
+        assert_eq!(
+            LinacPv::telemetry("LNBP05", "STATUS"),
+            "L:BPM:LNBP05:CONTROLLER:STATUS"
+        );
+        assert_eq!(
+            LinacPv::telemetry("LNBP05", "HEARTBEAT"),
+            "L:BPM:LNBP05:CONTROLLER:HEARTBEAT"
+        );
+    }
+
+    #[test]
+    fn orbit_pvs_address_the_correlator_not_a_crate() {
+        assert_eq!(LinacPv::orbit("H"), "L:BPM:ORBIT:H");
+        assert_eq!(LinacPv::orbit("VALID"), "L:BPM:ORBIT:VALID");
+        assert_eq!(LinacPv::orbit("CYCLE"), "L:BPM:ORBIT:CYCLE");
+        assert_eq!(
+            LinacPv::orbit("CONTROLLER:STATUS"),
+            "L:BPM:ORBIT:CONTROLLER:STATUS"
+        );
+        // ORBIT is a peer of the crates, never a crate name itself
+        assert!(!CRATES.contains(&"ORBIT"));
+    }
+
+    #[test]
+    fn lookups_resolve_segments_to_their_owner() {
+        assert_eq!(crate_of("BPH2OT"), Some("LNBP01"));
+        assert_eq!(crate_of("HPQ6"), Some("B400BPM3"));
+        assert_eq!(crate_of("NOPE"), None);
+        assert_eq!(module_of("BPH2OT").unwrap().module, 0);
+        // the full ACNET name survives for display: L: for Linac, B: for 400 MeV
+        assert_eq!(acnet_of("BPH2OT"), Some("L:BPH2OT"));
+        assert_eq!(acnet_of("HPQ6"), Some("B:HPQ6"));
+    }
+
+    #[test]
+    fn every_bpm_segment_is_unique_system_wide() {
+        // The PV handoff promises a BPM lives on exactly one crate; a
+        // duplicate would make crate_of() silently ambiguous.
+        let mut seen = std::collections::HashSet::new();
+        for m in MODULES.iter() {
+            for (name, _) in m.bpms() {
+                assert!(seen.insert(name), "duplicate BPM segment {name}");
+            }
+        }
+        assert_eq!(seen.len(), BPM_CHANNELS);
+    }
+
+    #[test]
+    fn crates_partition_the_modules() {
+        let total: usize = CRATES.iter().map(|c| crate_modules(c).len()).sum();
+        assert_eq!(total, MODULES.len());
+        assert_eq!(crate_modules("LNBP01").len(), 1);
+    }
+
+    #[test]
+    fn sections_come_from_the_namespace_location_text() {
+        assert_eq!(module_of("BPH2OT").unwrap().section, "LEL");
+        assert_eq!(module_of("D02BPH").unwrap().section, "HEL");
+        assert_eq!(module_of("HPQ6").unwrap().section, "400MeV");
+        // No section is left unresolved by the location parser.
+        assert!(
+            MODULES.iter().all(|m| m.section != "?"),
+            "unclassified section"
+        );
+    }
+
+    #[test]
+    fn plane_is_derived_for_all_three_linac_naming_patterns() {
+        // The namespace does not declare a plane; these are the three
+        // positions Linac device names put it in.
+        assert_eq!(plane_of("BPH2OT"), Plane::Horizontal);
+        assert_eq!(plane_of("BPV2OT"), Plane::Vertical);
+        assert_eq!(plane_of("D02BPH"), Plane::Horizontal);
+        assert_eq!(plane_of("D02BPV"), Plane::Vertical);
+        assert_eq!(plane_of("HPQ6"), Plane::Horizontal);
+        assert_eq!(plane_of("VPQ6"), Plane::Vertical);
+        assert_eq!(plane_of("BPHNTF"), Plane::Horizontal);
+        assert_eq!(plane_of("BPVNTF"), Plane::Vertical);
+    }
+
+    #[test]
+    fn every_module_resolves_a_distinct_plane_per_device() {
+        // A module claiming two horizontals would mean plane_of has
+        // misread one of the three naming patterns.
+        for m in MODULES.iter() {
+            let planes: Vec<_> = m.bpms().iter().map(|(_, p)| *p).collect();
+            let mut uniq = planes.clone();
+            uniq.dedup();
+            assert_eq!(
+                planes.len(),
+                uniq.len(),
+                "{} has two devices in one plane",
+                m.token()
+            );
+        }
+    }
+
+    #[test]
+    fn acnet_names_carry_their_machine_prefix() {
+        // Straight from the namespace's PV descriptions.
+        assert_eq!(acnet_of("BPH2OT"), Some("L:BPH2OT"));
+        assert_eq!(acnet_of("HPQ6"), Some("B:HPQ6"));
+        assert!(MODULES
+            .iter()
+            .flat_map(|m| m.devices.iter())
+            .all(|(_, a)| a.starts_with("L:") || a.starts_with("B:")));
+    }
+
+    #[test]
+    fn pair_labels_render_both_planes_and_the_single() {
+        assert_eq!(module_of("BPH2OT").unwrap().pair_label(), "BPH2OT/BPV2OT");
+        assert_eq!(module_of("VPQ11").unwrap().pair_label(), "VPQ11");
+    }
+
+    #[test]
+    fn exactly_13_modules_are_verify_unconfirmed() {
+        // linac-bpm's docs/EPICS_PV_HANDOFF.md #9: 25 of 129 channels
+        // (these 13 modules) had their crate/module assignment
+        // reconstructed from a garbled source table and are unconfirmed
+        // against hardware. CLAUDE.md promises this is marked; the
+        // registry must actually carry the flag, not just claim to.
+        let flagged: Vec<_> = MODULES.iter().filter(|m| m.verify_unconfirmed()).collect();
+        assert_eq!(flagged.len(), 13);
+        assert_eq!(VERIFY_UNCONFIRMED.len(), 13);
+        // Every flagged token must resolve to a real module in the roster
+        // (a stale hand-maintained entry would silently no-op otherwise).
+        for (crate_name, module) in VERIFY_UNCONFIRMED {
+            assert!(
+                MODULES
+                    .iter()
+                    .any(|m| m.crate_name == crate_name && m.module == module),
+                "VERIFY_UNCONFIRMED entry ({crate_name}, {module}) matches no module"
+            );
+        }
+    }
+
+    #[test]
+    fn every_hand_maintained_leaf_is_actually_served() {
+        // The roster is generated and so cannot name a PV the IOC does not
+        // serve. These tables are hand-maintained and carry no such
+        // guarantee: when linac-bpm dropped CALTONE, the TUI went on
+        // subscribing to a PV that had ceased to exist, and nothing caught
+        // it. SERVED_* comes from the same namespace file the roster does.
+        for (leaf, _) in MODULE_READOUTS {
+            assert!(
+                SERVED_MODULE_LEAVES.contains(&leaf),
+                "MODULE_READOUTS names {leaf}, which the IOC does not serve"
+            );
+        }
+        for (leaf, _) in SDAQ_SETTABLES {
+            assert!(
+                SERVED_MODULE_LEAVES.contains(&leaf),
+                "SDAQ_SETTABLES names {leaf}, which the IOC does not serve"
+            );
+        }
+        for (leaf, _, _) in WAVEFORM_FIELDS {
+            assert!(
+                SERVED_BPM_LEAVES.contains(&leaf),
+                "WAVEFORM_FIELDS names {leaf}, which the IOC does not serve"
+            );
+        }
+        for leaf in ORBIT_FIELDS {
+            assert!(
+                SERVED_ORBIT_LEAVES.contains(&leaf),
+                "ORBIT_FIELDS names {leaf}, which the IOC does not serve"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cal_tone_control_is_gone_for_good() {
+        // It could only ever be refused, and a refusal latches the sticky
+        // WRITE_REJECTED bit -- an operator would read that as writes being
+        // broken machine-wide. Regression guard: it must not come back
+        // without the register actually being identified.
+        assert!(!MODULE_READOUTS.iter().any(|(l, _)| l.contains("CALTONE")));
+        assert!(!SDAQ_SETTABLES.iter().any(|(l, _)| l.contains("CALTONE")));
+        assert!(!SERVED_MODULE_LEAVES.contains(&"CALTONE"));
+    }
+
+    #[test]
+    fn verify_unconfirmed_is_specific_not_blanket() {
+        // A spot check in both directions: LNBP03:MOD1 (BPHNTF/BPVNTF) is
+        // flagged per the source doc; LNBP01:MOD0 (BPH2OT/BPV2OT) is not.
+        assert!(module_of("BPHNTF").unwrap().verify_unconfirmed());
+        assert!(!module_of("BPH2OT").unwrap().verify_unconfirmed());
+    }
+}

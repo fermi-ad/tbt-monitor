@@ -1,0 +1,81 @@
+record(ai, "TST:PVA:AI") {
+    field(DESC, "Analog input with EGU + alarm limits")
+    field(VAL,  "2.0")
+    field(EGU,  "A")
+    field(PREC, "3")
+    field(HOPR, "10")
+    field(LOPR, "-10")
+    field(HIHI, "8")
+    field(HIGH, "6")
+    field(LOW,  "-6")
+    field(LOLO, "-8")
+    field(HHSV, "MAJOR")
+    field(HSV,  "MINOR")
+    field(LSV,  "MINOR")
+    field(LLSV, "MAJOR")
+}
+record(ao, "TST:PVA:AO") {
+    field(DESC, "Analog output with control limits")
+    field(VAL,  "0.0")
+    field(EGU,  "V")
+    field(PREC, "2")
+    field(DRVH, "100")
+    field(DRVL, "-100")
+}
+record(waveform, "TST:PVA:WAVE") {
+    field(DESC, "Double waveform [64]")
+    field(NELM, "64")
+    field(FTVL, "DOUBLE")
+    field(EGU,  "counts")
+}
+record(stringin, "TST:PVA:STR") {
+    field(DESC, "String value")
+    field(VAL,  "hello world")
+}
+record(mbbi, "TST:PVA:STATE") {
+    field(DESC, "Multi-state enum idle/running/error")
+    field(ZRST, "Idle")
+    field(ZRVL, "0")
+    field(ZRSV, "NO_ALARM")
+    field(ONST, "Running")
+    field(ONVL, "1")
+    field(ONSV, "MINOR")
+    field(TWST, "Error")
+    field(TWVL, "2")
+    field(TWSV, "MAJOR")
+    field(VAL,  "1")
+}
+record(longin, "TST:PVA:COUNT") {
+    field(DESC, "Event counter")
+    field(VAL,  "42")
+    field(EGU,  "events")
+}
+record(calc, "TST:PVA:SINE") {
+    field(DESC, "Monotonically updating counter")
+    field(SCAN, "1 second")
+    field(CALC, "(A+1)%360")
+    field(INPA, "TST:PVA:SINE.VAL")
+    field(VAL,  "0")
+    field(EGU,  "deg")
+    field(PREC, "1")
+}
+record(waveform, "TST:PVA:WAVEF") {
+    field(DESC, "Float waveform [8]")
+    field(NELM, "8")
+    field(FTVL, "FLOAT")
+    field(EGU,  "counts")
+}
+# A record-link chain for epics-tui's PV Tree (TREE:SUM -> TREE:SCALED -> TREE:RAW).
+record(ai, "TREE:RAW") {
+    field(VAL, "5")
+}
+record(calc, "TREE:SCALED") {
+    field(INPA, "TREE:RAW")
+    field(CALC, "A*2")
+    field(FLNK, "TREE:SUM")
+}
+record(calc, "TREE:SUM") {
+    field(INPA, "TREE:SCALED")
+    field(INPB, "TREE:RAW")
+    field(CALC, "A+B")
+}
