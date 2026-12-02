@@ -10,16 +10,39 @@ Each accepted event keeps the original position buffers. Raw intensity is read
 temporarily to qualify beam presence and is not included in the archive. The
 manifest retains the gate version, supporting channels and turn window,
 thresholds, matched intensity stream IDs and hashes, test-mode provenance, and
-missing-source reasons. Those records explain the decision; they cannot
-reconstruct discarded intensity arrays.
+missing-source reasons. New archives also record a compact threshold mask for
+the first 1,000 stored turns of each captured BPM, or the full waveform when
+shorter. The position payload files still contain the original samples.
 
 ## Beam and quality decisions
 
 The initial gate requires a fixed H/V pair on each of three digitizers in three
 different houses. Their raw intensity must jointly exceed each source's
 threshold on at least 487 turns in a common 512-turn window. The producer's
-strict `>` comparison is used. Only the qualified prefix, initially the first
-`min(actual_length, 50000)` turns, may establish beam presence.
+strict `>` comparison is used. The admission search covers the qualified
+prefix, initially the first `min(actual_length, 50000)` turns.
+
+The optional manifest field `early_intensity_evidence` has its own version,
+`raw-intensity-threshold-mask-v1`. Each source record identifies the exact
+position and intensity Redis ID, the capture-time threshold and the number of
+measured turns. Its `above_threshold_hex` encodes one bit per sample in
+lowercase hexadecimal. Bit 0 of byte 0 is stored turn 1. Unused high bits of
+the last byte are zero. An optional `nonfinite_hex` mask marks unavailable
+samples when the admission search ends before the early-turn range.
+
+The verified manifest binds each mask to the original intensity SHA256.
+Replay checks the captured position, intensity key, endpoint, exact Redis ID,
+length, threshold and recorded mode histories. Orbit requires a finite
+position and an above-threshold bit for the selected BPM and turn.
+A tune window requires a fully measured finite
+intensity interval with at least 95% of its samples strictly above the BPM's
+threshold, in addition to the usual position, optics and fit-quality checks.
+The fixed 512-turn admission decision and the early-turn masks can describe
+different parts of the same acquisition. For archives predating the masks,
+the original admission record supplies only its one 512-turn interval.
+To reconstruct per-BPM masks for an older archive, replay requires original
+intensity samples matching the archived source, Redis ID, sample count and
+digest.
 
 The checked-in `config/archive-policy.json` starts with
 `retention_enabled: false`: it makes durable decisions without retaining raw

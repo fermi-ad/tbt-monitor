@@ -259,6 +259,158 @@ fn sliding_archive_fit_skips_windows_outside_recorded_beam_evidence() {
 }
 
 #[test]
+fn per_bpm_archive_reproduces_both_live_planes_and_window_specific_gaps() {
+    use crate::archive::gate::SourceIntensitySupport;
+
+    let (mut live_spill, optics) = captured();
+    for (i, trace) in live_spill.traces.iter_mut().enumerate() {
+        let q = if trace.plane == "H" { 0.6512 } else { 0.7335 };
+        trace.samples = (0..EARLY_TUNE_MAX_TURN)
+            .map(|turn| {
+                let phase = std::f64::consts::TAU * q * turn as f64;
+                (100. + (Complex64::from_polar(1., phase) * optics[&trace.id]).re) as f32
+            })
+            .collect();
+        let mut intensity = vec![201.; EARLY_TUNE_MAX_TURN];
+        if i % 24 < 5 {
+            if trace.plane == "H" {
+                intensity[630..650].fill(200.); // equality fails the beam threshold
+            } else {
+                intensity[630] = f32::NAN; // even one nonfinite sample rejects this window
+            }
+        }
+        if i % 24 == 5 {
+            intensity[337..343].fill(0.); // six bad turns still meet 95 percent
+        }
+        trace.intensity = Some(intensity);
+    }
+    // Both data sources must exclude a board that lacks qualified mode evidence.
+    live_spill
+        .injection_modes
+        .as_mut()
+        .unwrap()
+        .digitizers
+        .remove("digit5");
+    let masks = live_spill
+        .traces
+        .iter()
+        .map(|t| {
+            (
+                t.id.clone(),
+                SourceIntensitySupport::from_raw(
+                    &t.source_stream_id,
+                    t.intensity_stream_id.as_ref().unwrap(),
+                    t.beam_threshold,
+                    t.intensity.as_ref().unwrap(),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let pairs = EarlyIntensityEvidence::from_sources(masks).unwrap();
+    let mut archive = live_spill.clone();
+    for trace in &mut archive.traces {
+        trace.intensity = None;
+        trace.intensity_stream_id = None;
+    }
+    let fixed_live = live(&live_spill, Ok(&optics));
+    let fixed_archive = measure_with(
+        &archive,
+        Evidence::ArchivePaired(archive.injection_modes.as_ref(), &pairs),
+        Ok(&optics),
+    );
+    assert_eq!(fixed_archive.beam_evidence, ARCHIVE_PAIRED_INTENSITY);
+    assert_eq!(
+        serde_json::to_value(&fixed_live.planes).unwrap(),
+        serde_json::to_value(&fixed_archive.planes).unwrap()
+    );
+    let early_live = early_trajectory_with(
+        &live_spill,
+        Evidence::Live(fixed_live.mode_evidence.as_ref()),
+        Ok(&optics),
+    );
+    let early_archive = early_trajectory_with(
+        &archive,
+        Evidence::ArchivePaired(fixed_archive.mode_evidence.as_ref(), &pairs),
+        Ok(&optics),
+    );
+    assert_eq!(early_archive, early_live);
+    for (plane, reason) in [("H", "weak_beam"), ("V", "invalid_intensity")] {
+        assert_eq!(fixed_archive.planes[plane].early.n_unqualified_mode, 4);
+        assert_eq!(fixed_archive.planes[plane].late.n_channels, 20);
+        let points = &early_archive[plane];
+        assert!(
+            points
+                .iter()
+                .filter(|p| p.turn_start_1 <= 631 && p.turn_stop_1 >= 649)
+                .any(|p| p.q.is_none() && p.reasons.iter().any(|r| r == reason))
+        );
+        assert_eq!(points.last().unwrap().turn_stop_1, 993);
+        assert!(points.last().unwrap().q.is_some());
+    }
+    // Only 19 vertical partners survive in this legacy recovery. Horizontal
+    // late fits can still be added and the original in-gate results stay intact.
+    let mut partial = BTreeMap::new();
+    for trace in live_spill
+        .traces
+        .iter()
+        .filter(|t| t.plane == "H" || t.ring_order < 19.)
+    {
+        partial.insert(
+            trace.id.clone(),
+            pairs
+                .recorded_source(&trace.id, &trace.source_stream_id)
+                .unwrap()
+                .clone(),
+        );
+    }
+    let partial = EarlyIntensityEvidence::from_sources(partial).unwrap();
+    let gate = archive_proof();
+    let old = early_trajectory_with(&archive, Evidence::Archive(&gate), Ok(&optics));
+    let extended = extended_trajectory_with(
+        &archive,
+        &gate,
+        Evidence::ArchivePaired(fixed_archive.mode_evidence.as_ref(), &partial),
+        Ok(&optics),
+    );
+    assert_eq!(extended["V"], old["V"]);
+    for (before, after) in old["H"].iter().zip(&extended["H"]) {
+        if after.beam_evidence.is_some() {
+            assert!(
+                before
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == ARCHIVE_COVERAGE_GAP)
+            );
+            assert_eq!(after.n_channels, Some(20));
+        } else {
+            assert_eq!(before, after);
+        }
+    }
+    assert_eq!(
+        extended["H"].last().unwrap().q,
+        early_live["H"].last().unwrap().q
+    );
+    assert_eq!(
+        extended["H"].last().unwrap().beam_evidence.as_deref(),
+        Some(ARCHIVE_PAIRED_INTENSITY)
+    );
+    // A compact mask cannot qualify a different position stream or threshold.
+    archive.traces[0].source_stream_id = "123-9".into();
+    archive.traces[24].beam_threshold = 199.;
+    let mismatch = measure_with(
+        &archive,
+        Evidence::ArchivePaired(archive.injection_modes.as_ref(), &pairs),
+        Ok(&optics),
+    );
+    for plane in ["H", "V"] {
+        let early = &mismatch.planes[plane].early;
+        assert!(early.q.is_none());
+        assert_eq!((early.n_channels, early.n_missing_intensity), (19, 1));
+    }
+}
+
+#[test]
 fn live_beam_and_mode_are_qualified_per_member_and_window() {
     let (mut spill, optics) = captured();
     spill.traces[0].intensity = None;

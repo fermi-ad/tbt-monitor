@@ -20,7 +20,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::gate::{self, BeamEvidence, GatePolicy, GateTrace, ModeEvidence, ModeSample};
+use super::SOURCE_COUNT;
+use super::gate::{
+    self, BeamEvidence, EARLY_INTENSITY_TURNS, EARLY_INTENSITY_VERSION, GatePolicy, GateTrace,
+    ModeEvidence, ModeSample, SourceIntensitySupport,
+};
 use super::storage::{Catalog, Payload};
 type StreamEntry = (String, Vec<(Vec<u8>, Vec<u8>)>);
 type StreamEntries = Vec<StreamEntry>;
@@ -52,8 +56,7 @@ use crate::tune::runtime::{Source, SourceConfig};
 const READ_TIMEOUT: Duration = Duration::from_millis(400);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) const MODE_KEY: &str = "{BPM}:DSP_TEST_MODE_R";
-const MODE_HISTORY_LIMIT: usize = 256;
-const SOURCE_COUNT: usize = 120;
+pub(super) const MODE_HISTORY_LIMIT: usize = 256;
 const WATCHDOG_MS: u64 = 60_000;
 const SOFTWARE: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
@@ -147,6 +150,7 @@ impl ArchivePolicy {
         // Positions and lookahead together occupy at most one inventory. Gate
         // prefixes, a second position-sized encoding allowance, four simultaneous
         // node replies, compression, allocator and application overhead fit here.
+        // The two early-turn masks add at most 250 bytes per source.
         let trace_bytes = self.max_samples_per_trace as u64 * 4;
         let working_bound = SOURCE_COUNT as u64 * trace_bytes * 2
             + SOURCE_COUNT as u64 * self.gate.max_turns as u64 * 4
@@ -282,7 +286,7 @@ fn load_sources(path: &Path) -> Result<SourceConfig> {
     Ok(config)
 }
 
-fn digest_json<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn digest_json<T: Serialize>(value: &T) -> Result<String> {
     Ok(sha256(&serde_json::to_vec(value)?))
 }
 
@@ -921,6 +925,7 @@ fn collect_bucket(
 
 struct Intensity {
     prefix: Option<Vec<f32>>,
+    early_support: Option<SourceIntensitySupport>,
     qualified_for_gate: bool,
     provenance: Value,
     reason: Option<String>,
@@ -933,6 +938,7 @@ fn intensity(
     policy: &ArchivePolicy,
 ) -> Intensity {
     let mut provenance = json!({"source_id": source.id, "digitizer": source.digitizer,
+        "source_endpoint": endpoint(source), "beam_threshold": source.beam_threshold,
         "stream_key": source.intensity_key, "position_stream_id": position.id,
         "stream_id": Value::Null, "paired_by_exact_id": false});
     let decoded = (|| {
@@ -952,27 +958,34 @@ fn intensity(
         );
         provenance["checksum_sha256"] = json!(sha256(&bytes));
         provenance["sample_count"] = json!(bytes.len() / 4);
-        let count = (bytes.len() / 4).min(policy.gate.max_turns);
+        let samples = bytes.len() / 4;
+        let count = samples.min(policy.gate.max_turns);
         provenance["qualified_prefix_samples"] = json!(count);
-        let prefix = bytes[..count * 4]
+        let read_count = samples.min(policy.gate.max_turns.max(EARLY_INTENSITY_TURNS));
+        let mut prefix = bytes[..read_count * 4]
             .chunks_exact(4)
             .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four-byte chunk")))
             .collect::<Vec<_>>();
         ensure!(
-            prefix.iter().all(|value| value.is_finite()),
+            prefix[..count].iter().all(|value| value.is_finite()),
             "nonfinite_intensity_in_qualified_prefix"
         );
         ensure!(
-            prefix.len() >= policy.gate.window_turns,
+            count >= policy.gate.window_turns,
             "intensity_prefix_shorter_than_gate_window"
         );
-        Ok::<_, anyhow::Error>(prefix)
+        let early_support =
+            SourceIntensitySupport::from_raw(&position.id, &id, source.beam_threshold, &prefix)
+                .context("invalid_early_intensity_identity_or_threshold")?;
+        prefix.truncate(count);
+        Ok::<_, anyhow::Error>((prefix, early_support))
     })();
     match decoded {
-        Ok(prefix) => {
+        Ok((prefix, early_support)) => {
             provenance["qualified_for_gate"] = json!(true);
             Intensity {
                 prefix: Some(prefix),
+                early_support: Some(early_support),
                 qualified_for_gate: true,
                 provenance,
                 reason: None,
@@ -984,6 +997,7 @@ fn intensity(
             provenance["reason"] = json!(reason);
             Intensity {
                 prefix: None,
+                early_support: None,
                 qualified_for_gate: false,
                 provenance,
                 reason: Some(reason),
@@ -1448,23 +1462,28 @@ fn build_manifest(
     config: &SourceConfig,
     event: &mut [Option<Position>],
     qualified: &Qualified,
+    policy: &ArchivePolicy,
     target: u64,
     mut details: Value,
 ) -> (Value, Vec<Payload>) {
     let mut streams = Vec::new();
     let mut payloads = Vec::new();
+    let mut early_sources = BTreeMap::new();
     for (index, source) in config.sources.iter().enumerate() {
         if !qualified.global_mode.qualified
             || !qualified
                 .node_modes
                 .get(&source.digitizer)
                 .is_some_and(|m| m.qualified)
-            || !qualified.intensities[index]
-                .as_ref()
-                .is_some_and(|i| i.qualified_for_gate)
         {
             continue;
         }
+        let Some(support) = qualified.intensities[index]
+            .as_ref()
+            .and_then(|i| i.early_support.as_ref())
+        else {
+            continue;
+        };
         let Some(position) = event[index].as_mut() else {
             continue;
         };
@@ -1472,6 +1491,7 @@ fn build_manifest(
             continue;
         };
         let path = format!("payloads/stream_{index:03}_{}.bin", source.id);
+        early_sources.insert(&source.id, support);
         streams.push(json!({"source_id": source.id, "device_label": source.digitizer,
             "digitizer": source.digitizer, "house": house(source), "bpm_ip": bpm_ip(source), "stream_key": source.position_key,
             "plane": source.plane, "stream_id": position.id, "stream_ms": position.ms,
@@ -1491,6 +1511,11 @@ fn build_manifest(
     details["captured_streams"] = json!(streams.len());
     details["stream_inventory"] = json!(inventory(config));
     details["streams"] = json!(streams);
+    details["early_intensity_evidence"] =
+        json!({"version": EARLY_INTENSITY_VERSION, "sources": early_sources});
+    details["mode_evidence"]["mode_guard_ms"] = json!(policy.mode_guard_ms);
+    details["mode_evidence"]["mode_max_gap_ms"] = json!(policy.mode_max_gap_ms);
+    details["mode_evidence"]["turn_period_us"] = json!(policy.turn_period_us);
     details["synthetic"] = json!(false);
     details["raw_payload_format"] = json!("redis_stream_field_underscore_little_endian_f32_bytes");
     details["payload_checksum_algorithm"] = json!("sha256");
@@ -1525,8 +1550,14 @@ fn memory_bytes(
         q.intensities
             .iter()
             .flatten()
-            .filter_map(|i| i.prefix.as_ref())
-            .map(|p| p.len() as u64 * 4)
+            .map(|i| {
+                let values = i.prefix.as_ref().map_or(0, |p| p.len() * 4);
+                let masks = i
+                    .early_support
+                    .as_ref()
+                    .map_or(0, SourceIntensitySupport::mask_bytes);
+                (values + masks) as u64
+            })
             .sum()
     });
     positions + gate
@@ -1749,7 +1780,7 @@ pub fn serve(
                 continue;
             }
             let (manifest, payloads) =
-                build_manifest(&config, &mut event, &qualified, target, details);
+                build_manifest(&config, &mut event, &qualified, &policy, target, details);
             catalog.store_event(spool_dir, target, &manifest, &payloads, &next)?;
             last_accepted_ms = Some(target);
         } else {
@@ -2190,6 +2221,7 @@ mod tests {
         let position = position(0, raw("1000-3", &values), &policy).unwrap();
         let wrong = intensity(&source, &position, Some(raw("1000-4", &values)), &policy);
         assert!(wrong.prefix.is_none());
+        assert!(wrong.early_support.is_none());
         let short = intensity(
             &source,
             &position,
@@ -2197,6 +2229,7 @@ mod tests {
             &policy,
         );
         assert!(short.prefix.is_none());
+        assert!(short.early_support.is_none());
         values[50_005] = f32::NAN;
         let tail = intensity(&source, &position, Some(raw("1000-3", &values)), &policy);
         assert_eq!(tail.prefix.as_ref().unwrap().len(), 50_000);
@@ -2206,6 +2239,28 @@ mod tests {
                 .prefix
                 .is_none()
         );
+    }
+
+    #[test]
+    fn short_admission_search_still_records_real_late_intensity_and_holes() {
+        let mut policy = ArchivePolicy::default();
+        policy.gate.max_turns = 512;
+        let source = source();
+        let mut values = vec![201.0; 1100];
+        values[700] = 200.0;
+        values[701] = f32::INFINITY;
+        let position = position(0, raw("1000-3", &vec![0.0; values.len()]), &policy).unwrap();
+        let pair = intensity(&source, &position, Some(raw("1000-3", &values)), &policy);
+        assert!(pair.qualified_for_gate);
+        assert_eq!(pair.prefix.unwrap().len(), 512);
+        assert_eq!(pair.provenance["qualified_prefix_samples"], 512);
+        assert_eq!(pair.provenance["beam_threshold"], 200.0);
+        let support = pair.early_support.unwrap();
+        assert_eq!(support.turn_supported(700), Some(false));
+        assert_eq!(support.turn_supported(701), None);
+        assert_eq!(support.window_supported(702, 128), Some(true));
+        assert_eq!(support.turn_supported(999), Some(true));
+        assert_eq!(support.turn_supported(1000), None);
     }
 
     #[test]

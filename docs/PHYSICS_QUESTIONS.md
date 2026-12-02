@@ -170,3 +170,103 @@ Use the 0.60 cutoff for both the published endpoint comparison
 (`injection-tune-trajectory-v2`). Retain the earlier method ID on previously
 recorded measurements so the 0.80 and 0.60 selection criteria remain
 identifiable. Compare operating periods using the recorded method.
+
+## 2026-12-02 — In what order does the beam pass the BPMs after injection?
+
+George Deinlein supplied the beam order from injection for each plane. His
+horizontal list starts at HP301 and ends at HP303 (59 BPMs). His vertical list
+starts at VP302 and ends at VP304 (60 BPMs). [Horizontal list](bpm-order/dr-bpm-ordered-horz.txt) · [Vertical list](bpm-order/dr-bpm-ordered-vert.txt)
+
+Derek requested a visible slot for HP201 so operators can see the missing
+measurement and recognize recovery after repair. The lattice table
+`FunctionsAtBPMs_newOptics_BPH301.dat` puts HP301 at 15.24 cm, HP201 at
+97.16 cm, and HP203 at 983.62 cm. Insert HP201 between those two names and
+preserve George’s order for every other BPM. VP204 occupies vertical slot 3.
+Both 2-D orbit views match labels, values, references, historical traces,
+valid-turn counts and cursor positions by BPM identity. HP201 requires
+channel-specific beam evidence for its point to appear. A missing point
+retains its slot. Verify the Overview and Recent injections views in Ghostty.
+
+### Does HP201 report a usable beam position?
+
+George suspected the pickup was disconnected. At 9:13 a.m. Central on
+December 2, digit24 was publishing fresh, paired 30,000-turn position and
+intensity waveforms for HP201 with test mode off. The collector classified
+both cycles sampled at that time as having no beam.
+
+The latest 200 beam-confirmed injections ran from 12:25 to 1:36 a.m. Central
+that morning. All 200 had live paired-intensity evidence for the orbit.
+Over turns 2–465, HP201 supplied **0 of 92,800** usable positions. HP203 and
+VP202, both on digit24, each supplied **92,800 of 92,800**. A usable sample
+requires a finite calibrated position and paired raw intensity above 200 counts.
+
+Five original beam-shot publications, sampled across the 50 most recent saved
+results in that interval, explain the difference. In both 128-turn windows of
+every shot, all 60 horizontal BPMs supplied usable position waveforms before
+the intensity check. HP201 alone failed the beam-intensity check in all ten
+windows. Each HP201 position and intensity pair had matching stream IDs and
+30,000 samples. The data support treating HP201 as unusable for beam position.
+The hardware follow-up is to trace the pickup cables to digit24 ADC inputs
+6 and 7. After repair, compare its paired intensity and finite calibrated
+position with HP203 on the same beam injections. A qualified HP201 reading
+fills the existing plot slot automatically.
+
+## 2026-12-02 — How much of the tune shift can we measure in the first 1,000 turns?
+
+George requested a longer tune plot to see the maximum shift after injection.
+In Recent injections, selecting turns 2–1,000 for the December 2 shot at
+07:36:25 UTC (`1796196985404-864360e79f3c83d1`) reproduced the cutoff.
+All 120 BPM stream IDs matched archive `spill_1796196985403`. Each position
+waveform contained 30,000 samples. The archived intensity evidence covered
+turns 1–512. Of 37 scheduled 128-turn windows per plane, 16 fit inside that
+interval. The last eligible window spanned turns 362–489, centered at 425.5.
+All 21 later windows lacked beam evidence. Two eligible H fits also failed
+quality checks. On December 2, none of the 120 matching intensity records
+remained in the source streams.
+
+| Plane | Accepted fits | Last accepted center | Largest observed signed ΔQ from turns 2–129 | Center at that ΔQ |
+| --- | ---: | ---: | ---: | ---: |
+| H | 14/37 | 377.5 | +0.00752 | 377.5 |
+| V | 16/37 | 425.5 | −0.00850 | 401.5 |
+
+The maximum through turn 1,000 is unknown for this shot. The shared range
+selector opens at 2–465 and has a one-action 2–1,000 preset. It reports
+missing beam evidence and failed fit quality separately. Each plane uses
+the first scheduled complete fit in the range as its baseline. When that
+fit and a later fit are valid, the marker gives the largest measured absolute
+departure with its signed ΔQ and center turn.
+
+For the 20:05:13 UTC shot, all 120 original intensity records were recovered
+by exact stream ID, length, and SHA-256. Replay of those records and of an
+isolated archive reconstructed with the new collector's intensity masks both
+matched the live orbit and tune results. H accepted 36 of 37 windows, through
+turns 866–993 centered at 929.5. V accepted 17, through turns 386–513
+centered at 449.5. An independent calculation reproduced every accepted
+tune to within 1.2 × 10⁻¹⁶ and every rejection reason.
+
+## 2026-12-02 — Why does the vertical tune trace sometimes end earlier?
+
+On that 20:05:13 UTC injection, all 59 usable vertical BPMs had beam
+intensity through turn 1,000. Of the 20 rejected vertical windows after
+center 449.5, 19 had a weak spectral peak, 17 had insufficient agreement
+across BPMs, and 16 failed the lattice overlap test. A window can fail
+several checks. The neighboring 20:10:48 UTC shot also measured V through
+449.5, with a weak peak and insufficient BPM agreement on all 20 later fits.
+
+Increasing the window length did not restore the standard estimator on the
+20:05:13 shot. Among windows lying wholly after turn 500, V passed 0/16
+at 128 turns, 0/10 at 256 turns, and 0/5 at 384 turns. H passed all 31.
+A separate experimental fit combined BPMs with their expected lattice
+phase. Frequencies selected on 15 digitizers were tested on 15 other
+digitizers. The held-out vertical amplitudes were 0.113 mm over turns
+501–750 and 0.224 mm over 751–1,000. The later frequency varied across
+digitizer resamples. This supports a weak residual oscillation near
+Q = 0.725. The two intervals do not resolve a late tune trajectory.
+
+The standard estimator did recover late V on other injections. Of 200
+consecutive paired shots examined that afternoon, 54 had an accepted
+vertical center after turn 500, 30 had at least two consecutive such
+centers, and 16 reached 929.5. The 19:52:34 UTC shot was selected to
+demonstrate the longest consecutive late segment in that sample. Its 14
+rejected centers from 473.5 through 785.5 form a gap. Its six accepted
+centers from 809.5 through 929.5 form a second magenta segment in Ghostty.

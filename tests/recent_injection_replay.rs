@@ -1,5 +1,5 @@
-//! Exercise the real bounded store with the opt-in, site-owned archive cohort.
-//! scripts/test_recent_injections_replay.py verifies the inputs before running this test.
+//! Exercise the saved-state CLI and the production bounded store. The opt-in
+//! archive tests use inputs verified by scripts/test_recent_injections_replay.py.
 use std::{
     collections::BTreeMap,
     fs,
@@ -21,6 +21,88 @@ struct Record {
     source_time_ms: u64,
     sources: Vec<SourceProvenance>,
     injection: InjectionResult,
+}
+
+#[test]
+fn recent_query_reads_only_the_requested_saved_turns_and_depth() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{path::Path, process::Command};
+
+    let state = tempfile::tempdir()?;
+    for ms in [10_u64, 20] {
+        recent::upsert_shot(
+            state.path(),
+            &BeamShot {
+                id: format!("shot-{ms}"),
+                source_time_ms: ms,
+                sources: vec![SourceProvenance {
+                    id: "HP301".into(),
+                    source_key: "position".into(),
+                    source_stream_id: format!("{ms}-0"),
+                    intensity_stream_id: None,
+                    sample_count: 4,
+                    intensity_sample_count: None,
+                }],
+                orbit_evidence: "archive_gate".into(),
+                calibration_sha256: Some("a".repeat(64)),
+                bpms: [
+                    ("H".into(), vec!["HP301".into()]),
+                    ("V".into(), vec!["VP302".into()]),
+                ]
+                .into(),
+                positions: [
+                    ("H".into(), vec![vec![0.0, ms as f32, 42.0]]),
+                    ("V".into(), vec![vec![f32::NAN; 3]]),
+                ]
+                .into(),
+                injection: None,
+            },
+        )?;
+    }
+    let db = state.path().join(recent::DATABASE_FILE);
+    let original = fs::read(&db)?;
+    let run = |path: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tbt-processor"))
+            .args(["recent-query", "--state-dir"])
+            .arg(path)
+            .args(args)
+            .output()
+    };
+    let page = |args: &[&str]| -> Result<Value> {
+        let out = run(state.path(), args)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let both = page(&["--start-turn", "3", "--end-turn", "3"])?;
+    assert_eq!(
+        both["query"],
+        json!({"limit":20, "start_turn":3, "end_turn":3})
+    );
+    assert_eq!(both["shots"][0]["H"]["orbit"], json!([10.0]));
+    assert_eq!(both["shots"][1]["H"]["orbit"], json!([20.0]));
+    assert_eq!(both["shots"][1]["V"]["orbit"], json!([null]));
+    let one = page(&["--limit", "1", "--start-turn", "3", "--end-turn", "1000"])?;
+    assert_eq!(one["shots"].as_array().unwrap().len(), 1);
+    assert_eq!(one["shots"][0]["id"], "shot-20");
+    assert_eq!(one["shots"][0]["H"]["orbit"], json!([31.0]));
+    assert_eq!(one["shots"][0]["H"]["orbit_counts"], json!([2]));
+    let gap = page(&["--start-turn", "1000", "--end-turn", "1000"])?;
+    assert_eq!(gap["shots"][0]["H"]["orbit_counts"], json!([0]));
+    assert_eq!(gap["shots"][0]["H"]["orbit"], json!([null]));
+    assert!(!run(state.path(), &["--limit", "0"])?.status.success());
+    assert!(!run(state.path(), &["--end-turn", "1001"])?.status.success());
+    let missing = state.path().join("absent");
+    assert!(!run(&missing, &[])?.status.success());
+    assert!(!missing.exists());
+    fs::create_dir_all(missing.join("recent-injections"))?;
+    fs::File::create(missing.join(recent::DATABASE_FILE))?;
+    assert!(!run(&missing, &[])?.status.success());
+    assert_eq!(original, fs::read(db)?);
+    Ok(())
 }
 
 #[test]
