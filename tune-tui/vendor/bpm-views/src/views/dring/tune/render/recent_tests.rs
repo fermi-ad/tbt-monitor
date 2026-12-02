@@ -83,34 +83,42 @@ fn draw_with_ui(
 }
 
 #[test]
-fn complete_fit_chips_navigate_the_full_early_grid_in_both_tiers() {
+fn fit_coverage_chips_navigate_and_edit_the_full_early_grid_in_both_tiers() {
     let mut payload = fixture();
     let shots = payload["shots"].as_array_mut().unwrap();
-    shots.push(shots.last().unwrap().clone());
-    let ids = ["dual-old", "vertical-only", "dual-new", "vertical-reject"];
-    for (index, (shot, id)) in shots.iter_mut().zip(ids).enumerate() {
+    let cases = [
+        ("dual-old", 0, 0),
+        ("vertical-complete", 1, 0),
+        ("vertical-31", 0, 6),
+        ("dual-new", 0, 0),
+        ("vertical-30", 0, 7),
+    ];
+    shots.resize(cases.len(), shots.last().unwrap().clone());
+    for (index, (shot, (id, h_rejected, v_rejected))) in shots.iter_mut().zip(cases).enumerate() {
         shot["id"] = json!(id);
         shot["source_time_ms"] = json!(1000 * (index + 1));
         shot["orbit_evidence"] = json!("live_paired_intensity");
         shot["early_tune_evidence"] = json!("paired_live_intensity");
         shot["early_tune_algorithm"] = json!("injection-tune-trajectory-v2");
-        for (plane, baseline) in [("H", 0.65), ("V", 0.75)] {
+        for (plane, baseline, rejected) in [("H", 0.65, h_rejected), ("V", 0.75, v_rejected)] {
             let fits: Vec<_> = TurnRange::FIRST_1000
                 .fits()
                 .enumerate()
                 .map(|(i, window)| {
+                    // Rejected windows have finite Q and valid fits on either side.
+                    let reasons: &[&str] = if (17..17 + rejected).contains(&i) {
+                        &["weak_peak"]
+                    } else {
+                        &[]
+                    };
                     json!({"turn_start_1":window.start, "turn_stop_1":window.end,
-                        "q":baseline + 0.0001 * (i + index) as f64})
+                        "q":baseline + 0.0001 * (i + index) as f64, "reasons":reasons})
                 })
                 .collect();
             shot[plane]["early_trajectory"] = json!(fits);
             shot[plane]["orbit_counts"] = json!([999, 0, 999]);
         }
     }
-    // Both shots have finite Q in every window, including the rejected interior fit.
-    shots[1]["H"]["early_trajectory"][17]["reasons"] = json!(["low_bpm_support"]);
-    shots[3]["V"]["early_trajectory"][17]["reasons"] = json!(["weak_peak"]);
-
     let mut t = TuneState::default();
     t.recent.enter();
     let press = |t: &mut TuneState, ch| {
@@ -119,6 +127,14 @@ fn complete_fit_chips_navigate_the_full_early_grid_in_both_tiers() {
     let assert_selection = |t: &TuneState, id| {
         let shot = &t.recent.visible().unwrap().shots[t.recent.selected_index().unwrap()];
         assert_eq!(shot.id, id);
+    };
+    let assert_title_badge = |text: &str, plane, badge| {
+        let title = format!("{plane} Q vs stored turn");
+        assert!(
+            text.lines()
+                .any(|line| line.contains(&title) && line.contains(badge)),
+            "{text}"
+        );
     };
     let click = |t: &mut TuneState, ui: &Ui, text: &str, chip: &str| {
         let (row, col) = text
@@ -137,20 +153,31 @@ fn complete_fit_chips_navigate_the_full_early_grid_in_both_tiers() {
         };
         t.recent.control(control);
     };
+    let enter_min = |t: &mut TuneState, min: &str| {
+        for _ in 0..t.recent.edit.as_ref().unwrap().text.len() {
+            t.recent_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        for ch in min.chars() {
+            press(t, ch);
+        }
+        t.recent_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
 
     press(&mut t, '2');
     press(&mut t, 'k');
     t.recent.receive(&response(payload.to_string())).unwrap();
-    assert_selection(&t, "vertical-reject");
+    let snapshot = std::ptr::from_ref(t.recent.visible().unwrap());
+    assert_selection(&t, "vertical-30");
     let dual_chip = "Both 37/37 · 2 (g)";
-    let vertical_chip = "V 37/37 · 3 (v)";
+    let vertical_chip = "V ≥31/37 · 4 (v)";
+    let min_chip = "V min (V)";
     let (text, _) = draw_size(&mut t, false, 80, 30);
     assert!(
-        text.contains(dual_chip) && text.contains(vertical_chip),
+        text.contains(dual_chip) && text.contains(vertical_chip) && text.contains(min_chip),
         "{text}"
     );
     assert!(
-        !text.contains("Complete H+V") && !text.contains("Complete V"),
+        !text.contains("Complete H+V") && !text.contains("Complete V") && !text.contains("Good V"),
         "{text}"
     );
 
@@ -158,7 +185,8 @@ fn complete_fit_chips_navigate_the_full_early_grid_in_both_tiers() {
         ('g', "dual-new"),
         ('g', "dual-old"),
         ('g', "dual-new"),
-        ('v', "vertical-only"),
+        ('v', "vertical-31"),
+        ('v', "vertical-complete"),
         ('v', "dual-old"),
         ('v', "dual-new"),
     ] {
@@ -169,44 +197,71 @@ fn complete_fit_chips_navigate_the_full_early_grid_in_both_tiers() {
     let mut ui = Ui::default();
     let (dual, images) = draw_with_ui(&mut t, true, 80, 30, &mut ui);
     assert_eq!(images, 2);
-    for title in ["H Q vs stored turn", "V Q vs stored turn"] {
-        assert!(
-            dual.lines()
-                .any(|line| line.contains(title) && line.contains("Complete H+V")),
-            "{dual}"
-        );
+    for plane in ["H", "V"] {
+        assert_title_badge(&dual, plane, "Complete H+V");
     }
     click(&mut t, &ui, &dual, vertical_chip);
-    assert_selection(&t, "vertical-only");
+    assert_selection(&t, "vertical-31");
+
+    let (good, images) = draw_size(&mut t, false, 80, 30);
+    assert_eq!(images, 0);
+    assert_eq!(good.matches("Good V").count(), 1, "{good}");
+    assert_title_badge(&good, "V", "Good V");
+    press(&mut t, 'v');
+    assert_selection(&t, "vertical-complete");
 
     let mut ui = Ui::default();
-    let (vertical, images) = draw_with_ui(&mut t, false, 80, 30, &mut ui);
-    assert_eq!(images, 0);
+    let (vertical, _) = draw_with_ui(&mut t, false, 80, 30, &mut ui);
     assert_eq!(vertical.matches("Complete V").count(), 1, "{vertical}");
-    assert!(
-        vertical
-            .lines()
-            .any(|line| line.contains("V Q vs stored turn") && line.contains("Complete V")),
-        "{vertical}"
-    );
+    assert_title_badge(&vertical, "V", "Complete V");
     assert!(!vertical.contains("Complete H+V"), "{vertical}");
     click(&mut t, &ui, &vertical, dual_chip);
     assert_selection(&t, "dual-old");
 
-    t.recent.control(Control::Select(3));
+    let mut ui = Ui::default();
+    let (text, _) = draw_with_ui(&mut t, false, 80, 30, &mut ui);
+    click(&mut t, &ui, &text, min_chip);
+    enter_min(&mut t, "30");
+    assert!(t.recent.edit.is_none());
+    assert_eq!(std::ptr::from_ref(t.recent.visible().unwrap()), snapshot);
+    press(&mut t, 'v');
+    assert_selection(&t, "vertical-30");
+    let (lowered, _) = draw_size(&mut t, false, 80, 30);
+    assert!(
+        lowered.contains("V ≥30/37 · 5 (v)") && lowered.contains(dual_chip),
+        "{lowered}"
+    );
+    assert_title_badge(&lowered, "V", "Good V");
+
+    t.recent_key(&KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT));
+    enter_min(&mut t, "38");
+    assert!(t.recent.edit.as_ref().unwrap().invalid);
+    enter_min(&mut t, "37");
+    assert!(t.recent.edit.is_none());
+    assert_eq!(std::ptr::from_ref(t.recent.visible().unwrap()), snapshot);
+    let (raised, _) = draw_size(&mut t, false, 80, 30);
+    assert!(
+        raised.contains("V ≥37/37 · 3 (v)") && raised.contains(dual_chip),
+        "{raised}"
+    );
+    assert!(!raised.contains("Good V"), "{raised}");
+
     for mode in ['s', 'f', '1'] {
         press(&mut t, 'k');
         press(&mut t, mode);
         let (text, _) = draw_size(&mut t, false, 80, 30);
         assert!(
-            !text.contains("37/37 ·")
+            !text.contains(dual_chip)
+                && !text.contains("V ≥")
+                && !text.contains(min_chip)
                 && !text.contains("Complete H+V")
-                && !text.contains("Complete V"),
+                && !text.contains("Complete V")
+                && !text.contains("Good V"),
             "{text}"
         );
         press(&mut t, 'g');
         press(&mut t, 'v');
-        assert_selection(&t, "vertical-reject");
+        assert_selection(&t, "vertical-30");
     }
 }
 

@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use bpm_views::views::dring::tune::recent::{DEFAULT_VERTICAL_MINIMUM, FULL_TUNE_FIT_COUNT};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,7 @@ pub struct Preferences {
     pub range: TurnRange,
     pub depth: usize,
     pub planes: PlaneChoice,
+    pub vertical_minimum: usize,
 }
 
 impl Default for Preferences {
@@ -60,6 +62,7 @@ impl Default for Preferences {
             range: TurnRange::STANDARD,
             depth: 20,
             planes: PlaneChoice::Both,
+            vertical_minimum: DEFAULT_VERTICAL_MINIMUM,
         }
     }
 }
@@ -70,6 +73,10 @@ impl Preferences {
         ensure!(
             (1..=MAX_SHOTS).contains(&self.depth),
             "Use a history depth of 1–{MAX_SHOTS}"
+        );
+        ensure!(
+            (1..=FULL_TUNE_FIT_COUNT).contains(&self.vertical_minimum),
+            "Use a vertical fit minimum of 1–{FULL_TUNE_FIT_COUNT}"
         );
         Ok(())
     }
@@ -145,11 +152,29 @@ mod tests {
     fn preference_defaults_and_validation() {
         let prefs: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(prefs, Preferences::default());
+        assert_eq!(prefs.vertical_minimum, DEFAULT_VERTICAL_MINIMUM);
         let prefs: Preferences =
             serde_json::from_str(r#"{"range":{"start":1,"end":999}}"#).unwrap();
         assert!(prefs.validate().is_err());
         let prefs: Preferences = serde_json::from_str(r#"{"depth":201}"#).unwrap();
         assert!(prefs.validate().is_err());
         assert!(serde_json::from_str::<Preferences>(r#"{"beam_threshold":3}"#).is_err());
+
+        let prefs: Preferences = serde_json::from_str(r#"{"vertical_minimum":28}"#).unwrap();
+        prefs.validate().unwrap();
+        assert_eq!(prefs.vertical_minimum, 28);
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Preferences>(&encoded).unwrap(),
+            prefs
+        );
+
+        for vertical_minimum in [0, FULL_TUNE_FIT_COUNT + 1] {
+            let prefs = Preferences {
+                vertical_minimum,
+                ..Preferences::default()
+            };
+            assert!(prefs.validate().is_err());
+        }
     }
 }

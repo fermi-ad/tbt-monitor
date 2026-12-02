@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use tui_core::ScreenLike;
 
 const TITLE: &str = "Delivery Ring";
-type SaveDefaults = dyn Fn(StartPage, RecentView, Planes) -> Result<(), String>;
+type SaveDefaults = dyn Fn(StartPage, RecentView, Planes, usize) -> Result<(), String>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartPage {
@@ -96,7 +96,7 @@ impl DeliveryRingScreen {
 
     pub fn with_save_defaults(
         mut self,
-        save: impl Fn(StartPage, RecentView, Planes) -> Result<(), String> + 'static,
+        save: impl Fn(StartPage, RecentView, Planes, usize) -> Result<(), String> + 'static,
     ) -> Self {
         self.save_defaults = Some(Box::new(save));
         self
@@ -106,6 +106,12 @@ impl DeliveryRingScreen {
         let tune = &mut self.dashboard.state.tune;
         tune.recent.control(Control::View(view));
         tune.set_planes(planes);
+    }
+
+    pub fn with_vertical_minimum(mut self, minimum: usize) -> Self {
+        let recent = &mut self.dashboard.state.tune.recent;
+        recent.set_vertical_minimum(minimum);
+        self
     }
 
     fn save_display_defaults(&mut self) -> bool {
@@ -128,7 +134,8 @@ impl DeliveryRingScreen {
         } else {
             StartPage::Tune
         };
-        let message = match save(page, tune.recent.view, tune.planes()) {
+        let vertical_minimum = tune.recent.vertical_minimum();
+        let message = match save(page, tune.recent.view, tune.planes(), vertical_minimum) {
             Ok(()) => "Saved personal display defaults".to_owned(),
             Err(error) => format!("Could not save display defaults · {error}"),
         };
@@ -333,16 +340,18 @@ mod tests {
         let registry = Registry::spawn_for(([127, 0, 0, 1], 0).into());
         let saved = Rc::new(Cell::new(None));
         let mut screen = DeliveryRingScreen::new(&registry, StartPage::Overview)
+            .with_vertical_minimum(28)
             .with_save_defaults({
                 let saved = Rc::clone(&saved);
-                move |page, view, planes| {
-                    saved.set(Some((page, view, planes)));
+                move |page, view, planes, vertical_minimum| {
+                    saved.set(Some((page, view, planes, vertical_minimum)));
                     Ok(())
                 }
             });
 
         click(&mut screen, &registry, "TUNE");
         click(&mut screen, &registry, "Recent injections");
+        assert_eq!(screen.dashboard.state.tune.recent.vertical_minimum(), 28);
         assert_eq!(
             screen.dashboard.state.tune.recent.range,
             TurnRange::STANDARD
@@ -371,6 +380,7 @@ mod tests {
         screen.handle_event(Event::Paste("37".into()), &registry);
         key(&mut screen, &registry, KeyCode::Enter);
         assert_eq!(screen.dashboard.state.tune.recent.limit, 37);
+        assert!(screen.dashboard.state.tune.recent.set_vertical_minimum(33));
         screen.handle_event(
             Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
             &registry,
@@ -384,6 +394,7 @@ mod tests {
                 },
                 RecentView::Trajectory,
                 Planes::Both,
+                33,
             ))
         );
         key(&mut screen, &registry, KeyCode::Esc);

@@ -15,9 +15,11 @@ Ghostty. The IOC applies its existing permissions to all setting changes.
   resumes the newest shot after holding a selection. **Custom** accepts an
   inclusive range or a single turn.
 - In **Tune/turn** at **2–1000**, green traces have all 37 fits in both
-  planes. **Both 37/37** (**g**) cycles through these shots. **V 37/37**
-  (**v**) also includes shots with complete vertical coverage only. Both
-  buttons show the number of matches in the displayed history.
+  planes. **Both 37/37** (**g**) cycles through those shots. **V ≥31/37**
+  (**v**) cycles through shots that meet the vertical cutoff, including both-plane
+  matches. **V min** (**Shift+V**) sets a personal cutoff from 1 to 37 accepted
+  fits. **Ctrl+S** saves it with your display defaults in the IOC-connected
+  viewer. The buttons count matches in the displayed history.
 - **Overview** retains the orbit source and event selectors, ghosts and
   depth, references, and delta plots. Scroll over a plot to zoom, drag to
   pan, and click the BPM or axis to inspect or edit the display range.

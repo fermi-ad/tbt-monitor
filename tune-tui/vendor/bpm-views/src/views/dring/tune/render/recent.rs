@@ -1,8 +1,8 @@
 //! Read-only recent injection plots. Both terminal graphics tiers share the
 //! same named ring slots, turn coordinates, missing values and held axes.
 use super::super::recent::{
-    CompleteTune, Control, FitSummary, Plane, Recent, Shot, Snapshot, TurnRange, View, FIT_STEP,
-    FIT_TURNS,
+    Control, FitSummary, Plane, Recent, Shot, Snapshot, TuneFlag, TurnRange, View, FIT_STEP,
+    FIT_TURNS, FULL_TUNE_FIT_COUNT,
 };
 use super::{button, line, plane_color, value, Planes, Tone, TuneAction, TuneState, Ui};
 use crate::theme;
@@ -91,7 +91,7 @@ fn toolbar(
     ui: &mut Ui,
     frame: &mut Frame,
     area: Rect,
-    complete_fits: &[Option<CompleteTune>],
+    tune_flags: &[Option<TuneFlag>],
 ) -> u16 {
     let r = &t.recent;
     let control = TuneAction::RecentControl;
@@ -176,24 +176,32 @@ fn toolbar(
         View::Orbit => None,
     };
     let toggle = toggle.map(|(label, ctl)| (label, Tone::Plain, control(ctl)));
-    let both = complete_fits
+    let both = tune_flags
         .iter()
-        .filter(|&&fit| fit == Some(CompleteTune::Both))
+        .filter(|&&fit| fit == Some(TuneFlag::Both))
         .count();
-    let vertical = complete_fits.iter().flatten().count();
-    let both_label = format!("Both 37/37 · {both} (g)");
-    let vertical_label = format!("V 37/37 · {vertical} (v)");
+    let vertical = tune_flags.iter().flatten().count();
+    let both_label = format!("Both {FULL_TUNE_FIT_COUNT}/{FULL_TUNE_FIT_COUNT} · {both} (g)");
+    let vertical_label = format!(
+        "V ≥{}/{FULL_TUNE_FIT_COUNT} · {vertical} (v)",
+        r.vertical_minimum()
+    );
     let tone = |count| if count == 0 { Tone::Off } else { Tone::Plain };
-    let complete = (!complete_fits.is_empty()).then_some([
+    let flags = (!tune_flags.is_empty()).then_some([
         (
             both_label.as_str(),
             tone(both),
-            control(Control::PreviousComplete(CompleteTune::Both)),
+            control(Control::PreviousFlagged(TuneFlag::Both)),
         ),
         (
             vertical_label.as_str(),
             tone(vertical),
-            control(Control::PreviousComplete(CompleteTune::Vertical)),
+            control(Control::PreviousFlagged(TuneFlag::Vertical)),
+        ),
+        (
+            "V min (V)",
+            Tone::Plain,
+            control(Control::EditVerticalMinimum),
         ),
     ]);
     toolbar_row(
@@ -204,7 +212,7 @@ fn toolbar(
         ranges
             .into_iter()
             .chain(toggle)
-            .chain(complete.into_iter().flatten()),
+            .chain(flags.into_iter().flatten()),
     )
 }
 
@@ -577,13 +585,18 @@ pub(in crate::views::dring::tune) fn render(
     now: f64,
 ) {
     let r = &t.recent;
-    let complete_fits: Vec<_> = r
+    let tune_flags: Vec<_> = r
         .visible()
-        .filter(|_| r.show_complete_tune())
+        .filter(|_| r.show_tune_flags())
         .into_iter()
-        .flat_map(|snapshot| snapshot.shots.iter().map(Shot::complete_tune))
+        .flat_map(|snapshot| {
+            snapshot
+                .shots
+                .iter()
+                .map(|shot| shot.tune_flag(r.vertical_minimum()))
+        })
         .collect();
-    let mut top = toolbar(t, ui, frame, area, &complete_fits);
+    let mut top = toolbar(t, ui, frame, area, &tune_flags);
     let count = r.visible().map_or(0, |s| s.shots.len());
     let state = if r.local_replay {
         if r.paused() {
@@ -704,7 +717,7 @@ pub(in crate::views::dring::tune) fn render(
     }
     for (index, &key) in keys.iter().enumerate() {
         let graph = plane_area(plots, keys.len(), index);
-        draw_plane(frame, graph, ui, t, key, fits.get(index), &complete_fits);
+        draw_plane(frame, graph, ui, t, key, fits.get(index), &tune_flags);
     }
 }
 
@@ -783,10 +796,10 @@ fn by_shot_curves(shots: &[Shot], key: &str, recent: &Recent) -> Vec<Curve> {
     }
 }
 
-fn complete_badge(fit: Option<CompleteTune>, key: &str) -> Option<(&'static str, Color)> {
-    match fit {
-        Some(CompleteTune::Both) => Some(("Complete H+V", theme::OK)),
-        Some(CompleteTune::Vertical) if key == "V" => Some(("Complete V", theme::ORBIT_V)),
+fn flag_color(flag: Option<TuneFlag>, key: &str) -> Option<Color> {
+    match flag {
+        Some(TuneFlag::Both) => Some(theme::OK),
+        Some(TuneFlag::Vertical) if key == "V" => Some(theme::ORBIT_V),
         _ => None,
     }
 }
@@ -796,18 +809,17 @@ fn overlay_curves(
     key: &str,
     recent: &Recent,
     selected: usize,
-    complete_fits: &[Option<CompleteTune>],
+    tune_flags: &[Option<TuneFlag>],
 ) -> Vec<Curve> {
     let shots = &snapshot.shots;
     let newest = shots.len() - 1;
     let base = plane_color(key);
     let mut curves = Vec::new();
-    let complete_color =
-        |i| complete_badge(complete_fits.get(i).copied().flatten(), key).map(|(_, color)| color);
-    let layers = |complete| {
-        (0..shots.len()).filter(move |&i| i != selected && complete_color(i).is_some() == complete)
+    let color_for = |i| flag_color(tune_flags.get(i).copied().flatten(), key);
+    let layers = |flagged| {
+        (0..shots.len()).filter(move |&i| i != selected && color_for(i).is_some() == flagged)
     };
-    // Keep complete fits above the ghosts, with the selected trace on top.
+    // Keep flagged shots above the ghosts, with the selected trace on top.
     for i in layers(false)
         .chain(layers(true))
         .chain(std::iter::once(selected))
@@ -815,7 +827,7 @@ fn overlay_curves(
         let p = plane(&shots[i], key);
         let color = if i == selected && i != newest {
             theme::WARN
-        } else if let Some(color) = complete_color(i) {
+        } else if let Some(color) = color_for(i) {
             color
         } else if i == newest {
             base
@@ -888,7 +900,7 @@ fn draw_plane(
     t: &mut TuneState,
     key: &str,
     fits: Option<&FitSummary>,
-    complete_fits: &[Option<CompleteTune>],
+    tune_flags: &[Option<TuneFlag>],
 ) {
     let r = &t.recent;
     let Some(snapshot) = r.visible() else { return };
@@ -902,7 +914,7 @@ fn draw_plane(
     let curves = if by_shot {
         by_shot_curves(&snapshot.shots, key, r)
     } else {
-        overlay_curves(snapshot, key, r, selected, complete_fits)
+        overlay_curves(snapshot, key, r, selected, tune_flags)
     };
     let names = if key == "H" {
         &snapshot.bpms.h
@@ -965,7 +977,7 @@ fn draw_plane(
             key,
             selected,
             fits,
-            complete_fits.get(selected).copied().flatten(),
+            tune_flags.get(selected).copied().flatten(),
         ),
         traces: curves.iter().map(|c| c.trace(x_offset)).collect(),
         x_auto,
@@ -989,7 +1001,7 @@ fn badges(
     key: &str,
     selected: usize,
     fits: Option<&FitSummary>,
-    complete_tune: Option<CompleteTune>,
+    tune_flag: Option<TuneFlag>,
 ) -> Vec<(String, Color)> {
     if r.view == View::ByShot {
         return Vec::new();
@@ -1011,7 +1023,12 @@ fn badges(
         badges.push(("HP201 gap".into(), tone));
     }
     badges.push((label.to_owned(), color));
-    if let Some((label, color)) = complete_badge(complete_tune, key) {
+    if let Some(color) = flag_color(tune_flag, key) {
+        let label = match tune_flag {
+            Some(TuneFlag::Both) => "Complete H+V",
+            _ if fits.is_some_and(|fit| fit.accepted == FULL_TUNE_FIT_COUNT) => "Complete V",
+            _ => "Good V",
+        };
         badges.push((label.into(), color));
     }
     if r.view == View::Trajectory {

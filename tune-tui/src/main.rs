@@ -152,10 +152,12 @@ fn main() -> Result<()> {
     let screen: Box<dyn ScreenLike> = if let Some(directory) = cli.recent_replay {
         Box::new(
             RecentReplay::open(directory, cli.processor, cli.tune_1000)
-                .map_err(anyhow::Error::msg)?,
+                .map_err(anyhow::Error::msg)?
+                .with_vertical_minimum(prefs.vertical_minimum),
         )
     } else {
-        let mut screen = DeliveryRingScreen::new(&registry, start);
+        let mut screen =
+            DeliveryRingScreen::new(&registry, start).with_vertical_minimum(prefs.vertical_minimum);
         if saved_preferences && !cli.tune_1000 {
             screen.restore_plot_preferences(
                 match prefs.view {
@@ -170,9 +172,16 @@ fn main() -> Result<()> {
                 },
             );
         }
-        screen = screen.with_save_defaults(move |page, view, planes| {
-            save_display_preferences(path.as_deref(), &prefs, page, view, planes)
-                .map_err(|error| error.to_string())
+        screen = screen.with_save_defaults(move |page, view, planes, vertical_minimum| {
+            save_display_preferences(
+                path.as_deref(),
+                &prefs,
+                page,
+                view,
+                planes,
+                vertical_minimum,
+            )
+            .map_err(|error| error.to_string())
         });
         if cli.snapshot.is_some() {
             let end = Instant::now() + Duration::from_secs(7);
@@ -241,6 +250,7 @@ fn save_display_preferences(
     page: StartPage,
     view: RecentView,
     planes: Planes,
+    vertical_minimum: usize,
 ) -> Result<()> {
     let mut prefs = defaults.clone();
     prefs.screen = match page {
@@ -268,6 +278,7 @@ fn save_display_preferences(
         Planes::Y => PlaneChoice::V,
         Planes::Both => PlaneChoice::Both,
     };
+    prefs.vertical_minimum = vertical_minimum;
     prefs.save(path)
 }
 

@@ -23,6 +23,9 @@ pub const FIT_TURNS: u16 = 128;
 pub const FIT_STEP: u16 = 24;
 const FIRST_TURN: u16 = EARLY_TURNS[0];
 const LAST_TURN: u16 = 1000;
+pub const FULL_TUNE_FIT_COUNT: usize =
+    ((LAST_TURN - FIRST_TURN + 1 - FIT_TURNS) / FIT_STEP + 1) as usize;
+pub const DEFAULT_VERTICAL_MINIMUM: usize = 31;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
@@ -123,16 +126,17 @@ pub enum Control {
     ToggleFullSpill,
     EditLimit,
     EditRange,
+    EditVerticalMinimum,
     Range(TurnRange),
     Step(isize),
-    PreviousComplete(CompleteTune),
+    PreviousFlagged(TuneFlag),
     Select(usize),
     Pause,
     Live,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompleteTune {
+pub enum TuneFlag {
     Vertical,
     Both,
 }
@@ -290,19 +294,21 @@ pub struct Shot {
 }
 
 impl Shot {
-    pub fn complete_tune(&self) -> Option<CompleteTune> {
-        let complete = |plane: &Plane| {
-            TurnRange::FIRST_1000
-                .fits()
-                .all(|window| plane.fitted_q(window).is_some())
-        };
-        if !complete(&self.v) {
+    pub fn tune_flag(&self, vertical_minimum: usize) -> Option<TuneFlag> {
+        let range = TurnRange::FIRST_1000;
+        let vertical_fits = range
+            .fits()
+            .filter(|&window| self.v.fitted_q(window).is_some())
+            .count();
+        if vertical_fits < vertical_minimum {
             return None;
         }
-        Some(if complete(&self.h) {
-            CompleteTune::Both
+        let both_complete = vertical_fits == FULL_TUNE_FIT_COUNT
+            && range.fits().all(|window| self.h.fitted_q(window).is_some());
+        Some(if both_complete {
+            TuneFlag::Both
         } else {
-            CompleteTune::Vertical
+            TuneFlag::Vertical
         })
     }
 }
@@ -407,6 +413,7 @@ impl Snapshot {
 enum Field {
     Limit,
     Range,
+    VerticalMinimum,
 }
 
 pub struct Edit {
@@ -419,6 +426,7 @@ impl Edit {
         match self.field {
             Field::Limit => "Injections (1–200)",
             Field::Range => "Turns (2–1000), start end or one turn",
+            Field::VerticalMinimum => "Minimum accepted V fits (1–37)",
         }
     }
     pub fn insert(&mut self, text: &str) {
@@ -449,6 +457,7 @@ pub struct Recent {
     pub full_spill: bool,
     pub range: TurnRange,
     pub limit: usize,
+    vertical_minimum: usize,
     pub message: Option<String>,
     pub edit: Option<Edit>,
     latest: Option<Arc<Snapshot>>,
@@ -473,6 +482,7 @@ impl Default for Recent {
             full_spill: false,
             range: TurnRange::default(),
             limit: 20,
+            vertical_minimum: DEFAULT_VERTICAL_MINIMUM,
             message: None,
             edit: None,
             latest: None,
@@ -524,12 +534,24 @@ impl Recent {
             .or_else(|| shots.len().checked_sub(1))
     }
 
-    pub fn show_complete_tune(&self) -> bool {
+    pub fn show_tune_flags(&self) -> bool {
         self.view == View::Trajectory && !self.full_spill && self.range == TurnRange::FIRST_1000
     }
 
-    fn previous_complete_tune(&self, group: CompleteTune) -> Option<usize> {
-        if !self.show_complete_tune() {
+    pub fn vertical_minimum(&self) -> usize {
+        self.vertical_minimum
+    }
+
+    pub fn set_vertical_minimum(&mut self, minimum: usize) -> bool {
+        if !(1..=FULL_TUNE_FIT_COUNT).contains(&minimum) {
+            return false;
+        }
+        self.vertical_minimum = minimum;
+        true
+    }
+
+    fn previous_flagged_tune(&self, group: TuneFlag) -> Option<usize> {
+        if !self.show_tune_flags() {
             return None;
         }
         let shots = &self.visible()?.shots;
@@ -539,8 +561,8 @@ impl Recent {
             .chain((selected..shots.len()).rev())
             .find(|&i| {
                 shots[i]
-                    .complete_tune()
-                    .is_some_and(|fit| fit == CompleteTune::Both || group == CompleteTune::Vertical)
+                    .tune_flag(self.vertical_minimum)
+                    .is_some_and(|fit| fit == TuneFlag::Both || group == TuneFlag::Vertical)
             })
     }
 
@@ -593,13 +615,17 @@ impl Recent {
             Control::View(view) => self.view = view,
             Control::ToggleDelta => self.delta = !self.delta,
             Control::ToggleFullSpill => self.full_spill = !self.full_spill,
-            Control::EditLimit | Control::EditRange => {
+            Control::EditLimit | Control::EditRange | Control::EditVerticalMinimum => {
+                let field = match ctl {
+                    Control::EditLimit => Field::Limit,
+                    Control::EditRange => Field::Range,
+                    Control::EditVerticalMinimum if self.show_tune_flags() => {
+                        Field::VerticalMinimum
+                    }
+                    _ => return,
+                };
                 self.edit = Some(Edit {
-                    field: if ctl == Control::EditLimit {
-                        Field::Limit
-                    } else {
-                        Field::Range
-                    },
+                    field,
                     text: String::new(),
                     invalid: false,
                 });
@@ -616,8 +642,8 @@ impl Recent {
                     self.control(Control::Select(i.saturating_add_signed(delta).min(last)));
                 }
             }
-            Control::PreviousComplete(group) => {
-                if let Some(i) = self.previous_complete_tune(group) {
+            Control::PreviousFlagged(group) => {
+                if let Some(i) = self.previous_flagged_tune(group) {
                     self.control(Control::Select(i));
                 }
             }
@@ -681,6 +707,13 @@ impl Recent {
                                 return;
                             }
                         }
+                        Field::VerticalMinimum => {
+                            if let Ok(minimum) = edit.text.parse() {
+                                if self.set_vertical_minimum(minimum) {
+                                    return;
+                                }
+                            }
+                        }
                     }
                     edit.invalid = true;
                     self.edit = Some(edit);
@@ -704,8 +737,9 @@ impl Recent {
             KeyCode::Char('n') => Control::EditLimit,
             KeyCode::Char('s') => Control::Range(TurnRange::STANDARD),
             KeyCode::Char('k') => Control::Range(TurnRange::FIRST_1000),
-            KeyCode::Char('g') => Control::PreviousComplete(CompleteTune::Both),
-            KeyCode::Char('v') => Control::PreviousComplete(CompleteTune::Vertical),
+            KeyCode::Char('g') => Control::PreviousFlagged(TuneFlag::Both),
+            KeyCode::Char('v') => Control::PreviousFlagged(TuneFlag::Vertical),
+            KeyCode::Char('V') => Control::EditVerticalMinimum,
             KeyCode::Char('r' | 't') => Control::EditRange,
             KeyCode::Left | KeyCode::PageUp => Control::Step(-1),
             KeyCode::Right | KeyCode::PageDown => Control::Step(1),

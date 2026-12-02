@@ -101,6 +101,11 @@ impl RecentReplay {
             pending: None,
         })
     }
+
+    pub fn with_vertical_minimum(mut self, minimum: usize) -> Self {
+        self.tune.recent.set_vertical_minimum(minimum);
+        self
+    }
 }
 
 impl ScreenLike for RecentReplay {
