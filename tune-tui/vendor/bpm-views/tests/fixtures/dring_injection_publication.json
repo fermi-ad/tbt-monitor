@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "algorithm": "injection-tune-delta-v1",
+  "result_kind": "live",
+  "acquisition_id": "1796133600100-0123456789abcdef",
+  "source_time_ms": 1796133600100,
+  "captured_at_ms": 1796133600140,
+  "processed_at_ms": 1796133600160,
+  "published_at_ms": 1796133600170,
+  "stale_after_ms": 30000,
+  "synthetic": false,
+  "warnings": [],
+  "injection": {
+    "schema_version": 1,
+    "algorithm": "injection-tune-delta-v1",
+    "acquisition_id": "1796133600100-0123456789abcdef",
+    "source_time_ms": 1796133600100,
+    "beam_evidence": "paired_live_intensity",
+    "mode_evidence": {
+      "global": {
+        "qualified": true
+      }
+    },
+    "planes": {
+      "H": {
+        "state": "valid",
+        "delta_q": 0.002,
+        "reasons": [],
+        "early": {
+          "turn_start_1": 2,
+          "turn_stop_1": 129,
+          "q": 0.651,
+          "candidate_q": 0.651,
+          "n_channels": 30,
+          "n_digitizers": 12
+        },
+        "late": {
+          "turn_start_1": 338,
+          "turn_stop_1": 465,
+          "q": 0.653,
+          "candidate_q": 0.653,
+          "n_channels": 28,
+          "n_digitizers": 11
+        }
+      },
+      "V": {
+        "state": "valid",
+        "delta_q": -0.0035,
+        "reasons": [],
+        "early": {
+          "turn_start_1": 2,
+          "turn_stop_1": 129,
+          "q": 0.71,
+          "candidate_q": 0.71,
+          "n_channels": 30,
+          "n_digitizers": 12
+        },
+        "late": {
+          "turn_start_1": 338,
+          "turn_stop_1": 465,
+          "q": 0.7065,
+          "candidate_q": 0.7065,
+          "n_channels": 28,
+          "n_digitizers": 11
+        }
+      }
+    }
+  }
+}

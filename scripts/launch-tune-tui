@@ -1,0 +1,140 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() {
+    printf 'tune-tui: %s\n' "$*" >&2
+    exit 1
+}
+
+scratch_directory() {
+    local directory=$1
+    [[ ! -L $directory ]] || fail "Scratch directory is a symlink: $directory"
+    mkdir -p -- "$directory" && [[ -O $directory && -w $directory ]] \
+        || fail "Cannot use scratch directory: $directory"
+}
+
+launch() (
+    umask 077
+    scratch_account=$1
+    shift
+    uid=$(id -u)
+    [[ $uid != 0 ]] || fail 'Run under your own CLX account with rootless Podman.'
+
+    registry=adregistry.fnal.gov/instrumentation/tune-tui
+    image=${TUNE_TUI_IMAGE:-}
+    pin_reserve=
+    if [[ -z $image ]]; then
+        here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+        pin=$here/tune-tui.image
+        [[ -r $pin ]] || fail 'No image pin. Install tune-tui.image beside the launcher or set TUNE_TUI_IMAGE.'
+        IFS=$' \t' read -r image pin_reserve extra < "$pin" || [[ -n $image ]] || fail "Empty release pin: $pin"
+        [[ -z $extra ]] || fail "Invalid release pin: $pin"
+    fi
+    [[ $image == "$registry"@sha256:* ]] || fail "Use a pinned $registry@sha256:… image."
+    digest=${image##*@sha256:}
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail 'The image pin must have a 64-digit SHA-256 digest.'
+    reserve=${pin_reserve:-524288}
+    [[ $reserve =~ ^[1-9][0-9]{0,9}$ ]] && (( reserve >= 524288 )) \
+        || fail 'The cold-pull reserve must be at least 524288 KiB.'
+    if [[ -n ${TUNE_TUI_MIN_FREE_KIB:-} ]]; then
+        [[ $TUNE_TUI_MIN_FREE_KIB =~ ^[1-9][0-9]{0,9}$ ]] || fail 'Invalid TUNE_TUI_MIN_FREE_KIB.'
+        if (( TUNE_TUI_MIN_FREE_KIB > reserve )); then
+            reserve=$TUNE_TUI_MIN_FREE_KIB
+        fi
+    fi
+
+    command -v podman > /dev/null || fail 'Podman is required on the CLX host.'
+    command -v flock > /dev/null || fail 'flock is required on the CLX host.'
+    [[ -d $scratch_account && -O $scratch_account && -w $scratch_account ]] \
+        || fail "The user scratch directory is unavailable: $scratch_account"
+    [[ $(cd -P -- "$scratch_account" && pwd -P) == "$scratch_account" ]] \
+        || fail "The user scratch directory must resolve to $scratch_account."
+
+    host_config=${XDG_CONFIG_HOME:-$HOME/.config}
+    host_runtime=${XDG_RUNTIME_DIR:-/run/user/$uid}
+    preferences=$host_config/tune-tui
+    [[ $preferences == /* && $preferences != *:* ]] || fail 'Use an absolute XDG_CONFIG_HOME without colons.'
+
+    # Preserve an existing registry login for the pull without mounting it into the container.
+    if [[ -z ${REGISTRY_AUTH_FILE:-} ]]; then
+        for auth in "$host_runtime/containers/auth.json" "$host_config/containers/auth.json" "$HOME/.docker/config.json"; do
+            if [[ -r $auth ]]; then
+                export REGISTRY_AUTH_FILE=$auth
+                break
+            fi
+        done
+    fi
+
+    scratch=$scratch_account/tune-tui
+    scratch_directory "$scratch"
+    for child in graphroot imagestore runroot libpod volumes sessions exports leases known home cache config data runtime state; do
+        scratch_directory "$scratch/$child"
+    done
+    session=$(mktemp -d "$scratch/sessions/session.XXXXXXXXXX") || fail 'Cannot allocate scratch for this session.'
+    trap 'rm -rf -- "$session"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    export HOME=$scratch/home XDG_CACHE_HOME=$scratch/cache XDG_CONFIG_HOME=$scratch/config
+    export XDG_DATA_HOME=$scratch/data XDG_RUNTIME_DIR=$scratch/runtime XDG_STATE_HOME=$scratch/state TMPDIR=$session
+    podman_cmd=(podman --remote=false --events-backend=none
+        "--root=$scratch/graphroot" "--imagestore=$scratch/imagestore" "--runroot=$scratch/runroot"
+        "--tmpdir=$scratch/libpod" "--volumepath=$scratch/volumes")
+
+    # Lease the selected generation through container startup and exit. A different
+    # release can pull concurrently with a running session, but cannot prune its image.
+    exec 8> "$scratch/leases/$digest"
+    flock --shared 8
+    exec 9> "$scratch/cache.lock"
+    flock --exclusive 9
+    if "${podman_cmd[@]}" image exists "$image"; then
+        :
+    else
+        [[ $? == 1 ]] || fail 'Could not inspect the dedicated Podman cache.'
+        available=$(LC_ALL=C df -Pk "$scratch" | awk 'NR == 2 { print $4 }')
+        [[ $available =~ ^[0-9]+$ ]] || fail "Cannot measure free space on $scratch."
+        (( available >= reserve )) \
+            || fail "Insufficient scratch: ${available} KiB free, ${reserve} KiB required before pulling."
+        printf 'Pulling %s\n' "$image" >&2
+        "${podman_cmd[@]}" pull --quiet "$image" > /dev/null \
+            || fail 'The pinned image pull failed.'
+    fi
+    : > "$scratch/known/$digest"
+
+    # Only prune earlier pins recorded by this launcher. Podman also refuses to
+    # remove a referenced image without --force, including after an interrupted launch.
+    for old in "$scratch/known/"*; do
+        name=${old##*/}
+        [[ -f $old && $name != "$digest" && $name =~ ^[0-9a-f]{64}$ ]] || continue
+        (
+            flock --exclusive --nonblock 7 || exit 0
+            previous=$registry@sha256:$name
+            if "${podman_cmd[@]}" image exists "$previous"; then
+                "${podman_cmd[@]}" image rm "$previous" > /dev/null 2>&1 || exit 0
+            else
+                [[ $? == 1 ]] || exit 0
+            fi
+            rm -f -- "$old"
+        ) 7> "$scratch/leases/$name"
+    done
+    flock --unlock 9
+    exec 9>&-
+
+    [[ ! -L $preferences ]] && mkdir -p -- "$preferences" \
+        || fail "Cannot use the preferences directory: $preferences"
+    run_args=(run --rm --pull=never --network=host --read-only --read-only-tmpfs=false
+        --cap-drop=all --security-opt=no-new-privileges --security-opt=label=disable
+        --log-driver=none --http-proxy=false "--env=TERM=${TERM:-xterm-256color}"
+        "--volume=$preferences:/config:rw" "--volume=$scratch/exports:/exports:rw"
+        "--volume=$session:/session:rw")
+    if [[ -n ${TUNE_TUI_GRAPHICS:-} ]]; then
+        run_args+=("--env=TUNE_TUI_GRAPHICS=$TUNE_TUI_GRAPHICS")
+    fi
+    if [[ -t 0 && -t 1 ]]; then
+        run_args+=(--interactive --tty)
+    fi
+    "${podman_cmd[@]}" "${run_args[@]}" "$image" "$@"
+)
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    launch "/scratch/user-temp/$(id -un)" "$@"
+fi

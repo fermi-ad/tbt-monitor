@@ -1,0 +1,24 @@
+[package]
+name = "bpm-views"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ratatui.workspace = true
+crossterm.workspace = true
+crossbeam-channel.workspace = true
+chrono.workspace = true
+epics-client.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tui-core.workspace = true
+pv-registry.workspace = true
+bpm-registry = { path = "../bpm-registry" }
+tui-gfx.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+pvxs-sys = "0.1.2"
+test-support.workspace = true
