@@ -229,6 +229,23 @@ pub fn early_trajectory_live(
     early_trajectory_with(input, Evidence::Live(Some(checked_modes)), site_optics())
 }
 
+/// Retained waveforms can outlive the site's optics mount. Check the saved
+/// optics bytes against this algorithm's lattice before recomputing early fits.
+pub(super) fn early_trajectory_retained(
+    input: &SpillInput,
+    checked_modes: &InjectionModes,
+    optics: Option<&[u8]>,
+) -> EarlyTuneTrajectory {
+    let optics = optics
+        .ok_or("optics_unavailable")
+        .and_then(|bytes| parse_optics(bytes, OPTICS_TABLE_SHA256));
+    early_trajectory_with(
+        input,
+        Evidence::Live(Some(checked_modes)),
+        optics.as_ref().map_err(|&reason| reason),
+    )
+}
+
 /// Sliding position-only fits backed by the beam gate of a verified archive.
 pub fn early_trajectory_archive(
     input: &SpillInput,
@@ -536,10 +553,14 @@ fn load_optics(path: &Path, required_sha256: &str) -> Result<Optics, &'static st
     std::fs::File::open(path)
         .and_then(|file| file.take(65_537).read_to_end(&mut bytes))
         .map_err(|_| "optics_unavailable")?;
-    if bytes.len() > 65_536 || format!("{:x}", Sha256::digest(&bytes)) != required_sha256 {
+    parse_optics(&bytes, required_sha256)
+}
+
+fn parse_optics(bytes: &[u8], required_sha256: &str) -> Result<Optics, &'static str> {
+    if bytes.len() > 65_536 || format!("{:x}", Sha256::digest(bytes)) != required_sha256 {
         return Err("optics_checksum_mismatch");
     }
-    let mut lines = std::str::from_utf8(&bytes)
+    let mut lines = std::str::from_utf8(bytes)
         .map_err(|_| "invalid_optics_table")?
         .lines();
     if lines.next() != Some("bpm,beta_cm,phase_turns") {

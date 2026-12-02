@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import subprocess
 import sys
@@ -179,6 +180,22 @@ else:
         self.assertEqual([entry["command"] for entry in self.events()], ["image"])
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(list(self.scratch.joinpath("sessions").iterdir()), [])
+
+    def test_terminal_launch_requests_a_podman_pty_and_forwards_term(self):
+        command, env = self.invocation(CURRENT, "--screen", "saved")
+        env["TERM"] = "xterm-ghostty"
+        master, slave = pty.openpty()
+        try:
+            result = subprocess.run(command, env=env, stdin=slave, stdout=slave,
+                                    stderr=subprocess.PIPE, text=True, timeout=15)
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.events()[-1]["args"]
+        self.assertIn("--interactive", args)
+        self.assertIn("--tty", args)
+        self.assertIn("--env=TERM=xterm-ghostty", args)
 
     def test_pin_file_carries_release_space_budget(self):
         launcher = self.root / "launch-tune-tui"

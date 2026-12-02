@@ -1,4 +1,4 @@
-//! Position-only analysis of immutable captures verified by the Spark offloader.
+//! Isolated analysis of verified archives and retained Delivery Ring waveforms.
 
 mod exact_pairs;
 pub mod seed;
@@ -21,11 +21,13 @@ use crate::archive::storage::{ArchiveRecord, Catalog, early_intensity_evidence, 
 
 use super::{
     AcceptedSpec, EnsembleMode, MeasurementSpec, SourceProvenance, SpillInput, TraceInput,
-    TuneResult, analysis, injection, redis_io::now_ms,
+    TuneResult, analysis, history::redis_saved, injection, recent, redis_io::now_ms,
+    redis_state::RedisState,
 };
 
 const ANALYSIS_VERSION: &str = "paper-best-n-v1";
 const REPLAY_KIND: &str = "position_only_replay";
+const RETAINED_REPLAY_KIND: &str = "retained_waveform_replay";
 const DEADLINE: Duration = Duration::from_secs(120);
 const MAX_RESULTS: usize = 16;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -83,7 +85,9 @@ pub enum ReplayStatus {
 }
 
 pub struct ReplayQueue {
-    options: ReplayOptions,
+    archive: Option<ReplayOptions>,
+    retained: Option<RedisState>,
+    work_dir: PathBuf,
     state: Arc<Mutex<QueueState>>,
 }
 
@@ -198,6 +202,45 @@ struct WorkerJob {
     recorded_sources: Option<Vec<SourceProvenance>>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct OrbitRange {
+    pub(crate) start: u16,
+    pub(crate) end: u16,
+}
+
+impl OrbitRange {
+    pub(crate) fn slice(self) -> Result<recent::OrbitSlice> {
+        ensure!(
+            usize::from(self.start) >= injection::EARLY_TUNE_FIRST_TURN
+                && self.start <= self.end
+                && usize::from(self.end) <= recent::MAX_ORBIT_TURN,
+            "orbit requires 2 <= start <= end <= {}",
+            recent::MAX_ORBIT_TURN
+        );
+        Ok(recent::OrbitSlice::Range {
+            start: self.start,
+            end: self.end,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RetainedWorkerJob {
+    capture_id: String,
+    capture_generation: u64,
+    settings: AcceptedSpec,
+    private_spec: bool,
+    generation: u64,
+    orbit: Option<OrbitRange>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReplayJob {
+    Archive(WorkerJob),
+    Retained(RetainedWorkerJob),
+}
+
 #[derive(Serialize)]
 struct ReplayProvenance {
     id: String,
@@ -214,6 +257,25 @@ struct ReplayResult {
     #[serde(flatten)]
     tune: TuneResult,
     archive: ReplayProvenance,
+}
+
+#[derive(Serialize)]
+struct RetainedProvenance {
+    id: String,
+    generation: u64,
+    configuration_revision: u64,
+    threshold_override: Option<f64>,
+    private_spec: bool,
+    waveform_sha256: String,
+    waveforms: redis_saved::WaveformStatus,
+}
+
+#[derive(Serialize)]
+struct RetainedReplayResult {
+    #[serde(flatten)]
+    tune: TuneResult,
+    retained: RetainedProvenance,
+    orbit: Option<recent::Page>,
 }
 
 impl ReplayQueue {
@@ -239,9 +301,29 @@ impl ReplayQueue {
             "Spark SSH identity and host-key files must use absolute paths"
         );
         Ok(Self {
-            options,
+            work_dir: options.work_dir.clone(),
+            archive: Some(options),
+            retained: None,
             state: Arc::new(Mutex::new(QueueState::default())),
         })
+    }
+
+    pub(crate) fn retained_only(work_dir: PathBuf, redis: RedisState) -> Self {
+        Self {
+            archive: None,
+            retained: Some(redis),
+            work_dir,
+            state: Arc::new(Mutex::new(QueueState::default())),
+        }
+    }
+
+    pub(crate) fn with_retained(mut self, redis: RedisState) -> Self {
+        self.retained = Some(redis);
+        self
+    }
+
+    pub(crate) fn archive_configured(&self) -> bool {
+        self.archive.is_some()
     }
 
     pub fn list_archives(
@@ -250,11 +332,18 @@ impl ReplayQueue {
         before: Option<(u64, &str)>,
         before_ms: Option<u64>,
     ) -> Result<(Vec<ArchiveEntry>, Option<(u64, String)>)> {
-        list_archives(&self.options.catalog_dir, limit, before, before_ms)
+        let options = self
+            .archive
+            .as_ref()
+            .context("Spark archive is not configured")?;
+        list_archives(&options.catalog_dir, limit, before, before_ms)
     }
 
     pub fn archive_candidate(&self, source_time_ms: u64) -> Result<Option<String>> {
-        let records = Catalog::open_readonly(&self.options.catalog_dir)?.list_verified(
+        let Some(options) = &self.archive else {
+            return Ok(None);
+        };
+        let records = Catalog::open_readonly(&options.catalog_dir)?.list_verified(
             source_time_ms.saturating_sub(ARCHIVE_TOLERANCE_MS),
             source_time_ms.saturating_add(ARCHIVE_TOLERANCE_MS),
             2,
@@ -274,6 +363,11 @@ impl ReplayQueue {
         source: ReplaySource<'_>,
         draft: Option<MeasurementSpec>,
     ) -> Result<ReplayStatus> {
+        let options = self
+            .archive
+            .as_ref()
+            .context("Spark archive is not configured")?
+            .clone();
         let (id, recorded) = match source {
             ReplaySource::Archive(id) => (id.to_owned(), None),
             ReplaySource::Saved(recorded) => {
@@ -284,7 +378,7 @@ impl ReplayQueue {
             }
         };
         let target_ms = archive_time(&id)?;
-        let (archive, raw_receipt) = Catalog::open_readonly(&self.options.catalog_dir)?
+        let (archive, raw_receipt) = Catalog::open_readonly(&options.catalog_dir)?
             .verified_archive(&id)?
             .context("verified archive is unavailable in the catalog")?;
         ensure!(
@@ -308,7 +402,73 @@ impl ReplayQueue {
             });
         }
         let key = job_key(&archive, &settings, recorded_sources.as_deref())?;
+        self.submit(key, move |generation, deadline| {
+            let job = WorkerJob {
+                archive,
+                manifest_sha256: receipt.manifest_sha256.clone(),
+                settings,
+                generation,
+                recorded_sources,
+            };
+            process_job(&options, &receipt, &job, deadline)
+        })
+    }
 
+    pub(crate) fn request_retained(
+        &self,
+        capture: &TuneResult,
+        draft: Option<MeasurementSpec>,
+        orbit: Option<OrbitRange>,
+    ) -> Result<ReplayStatus> {
+        ensure!(
+            self.retained.is_some(),
+            "Retained waveforms are not configured"
+        );
+        if let Some(range) = orbit {
+            range.slice()?;
+        }
+        let id = capture.acquisition_id.clone();
+        let capture_generation = capture.generation;
+        let private_spec = draft.is_some();
+        let mut settings = self.settings(Some(capture))?;
+        if let Some(draft) = draft {
+            settings.spec = draft;
+        }
+        settings.spec.validate()?;
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                RETAINED_REPLAY_KIND,
+                &id,
+                capture_generation,
+                &settings,
+                private_spec,
+                orbit,
+                software_version(),
+            ),
+        )?;
+        let key = format!("{:x}", hash.finalize());
+        let work_dir = self.work_dir.clone();
+        self.submit(key, move |generation, deadline| {
+            let work = replay_work(&work_dir)?;
+            let job = RetainedWorkerJob {
+                capture_id: id,
+                capture_generation,
+                settings,
+                private_spec,
+                generation,
+                orbit,
+            };
+            run_job(work.path(), &job, deadline)
+        })
+    }
+
+    fn submit(
+        &self,
+        key: String,
+        run: impl FnOnce(u64, Instant) -> Result<Arc<str>> + Send + std::panic::UnwindSafe + 'static,
+    ) -> Result<ReplayStatus> {
         let mut state = self.state.lock().expect("replay state lock");
         if let Some(index) = state
             .cache
@@ -330,27 +490,18 @@ impl ReplayQueue {
         state.generation += 1;
         let generation = state.generation;
         let token = format!("{}-{:x}-{:x}", key, now_ms(), generation);
-        let job = WorkerJob {
-            archive,
-            manifest_sha256: receipt.manifest_sha256.clone(),
-            settings,
-            generation,
-            recorded_sources,
-        };
         state.running = Some(Running {
             key,
             token: token.clone(),
         });
-        let options = self.options.clone();
         let state_for_worker = Arc::clone(&self.state);
         let deadline = Instant::now() + DEADLINE;
         let spawned = thread::Builder::new()
             .name("tune-replay".into())
             .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(|| process_job(&options, &receipt, &job, deadline))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("replay worker panicked")))
-                        .map_err(|error| bounded_message(&format!("{error:#}")));
+                let result = std::panic::catch_unwind(|| run(generation, deadline))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("replay worker panicked")))
+                    .map_err(|error| bounded_message(&format!("{error:#}")));
                 state_for_worker
                     .lock()
                     .expect("replay state lock")
@@ -388,7 +539,14 @@ impl ReplayQueue {
                 spec: recorded.effective_spec.clone(),
             });
         }
-        let path = self.options.state_dir.join("accepted-spec.json");
+        if let Some(redis) = &self.retained {
+            return redis.accepted_spec();
+        }
+        let options = self
+            .archive
+            .as_ref()
+            .context("Spark archive is not configured")?;
+        let path = options.state_dir.join("accepted-spec.json");
         match File::open(path) {
             Ok(file) => read_json(file, MAX_SETTINGS_SNAPSHOT_BYTES, "accepted settings"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AcceptedSpec {
@@ -506,18 +664,25 @@ fn process_job(
     job: &WorkerJob,
     deadline: Instant,
 ) -> Result<Arc<str>> {
-    let work = tempfile::Builder::new()
-        .prefix("replay-")
-        .tempdir_in(&options.work_dir)
-        .context("create private replay scratch directory")?;
+    let work = replay_work(&options.work_dir)?;
     let archive_path = work.path().join("capture.tar.zst");
     retrieve_archive(options, receipt, &archive_path, deadline)?;
+    run_job(work.path(), job, deadline)
+}
 
-    let job_path = work.path().join("job.json");
+fn replay_work(path: &Path) -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("replay-")
+        .tempdir_in(path)
+        .context("create private replay scratch directory")
+}
+
+fn run_job(work: &Path, job: &impl Serialize, deadline: Instant) -> Result<Arc<str>> {
+    let job_path = work.join("job.json");
     let mut job_file = BufWriter::new(File::create(&job_path)?);
     serde_json::to_writer(&mut job_file, job)?;
     job_file.flush()?;
-    let errors_path = work.path().join("errors");
+    let errors_path = work.join("errors");
     ensure!(
         Instant::now() < deadline,
         "replay exceeded its 120-second deadline"
@@ -542,7 +707,7 @@ fn process_job(
         bail!("replay analysis failed: {}", bounded_message(error.trim()));
     }
     let mut json = String::new();
-    File::open(work.path().join("result.json"))?
+    File::open(work.join("result.json"))?
         .take(MAX_RESULT_BYTES as u64 + 1)
         .read_to_string(&mut json)?;
     ensure!(
@@ -721,9 +886,21 @@ fn receive_archive(source: impl Read, expected: &Receipt, destination: &Path) ->
 
 /// Run the CPU-bound part in a subprocess so the supervisor can terminate it.
 pub fn run_worker(job_path: &Path) -> Result<()> {
-    let job: WorkerJob = read_json(File::open(job_path)?, 1024 * 1024, "replay job")?;
+    let job: ReplayJob = read_json(File::open(job_path)?, 1024 * 1024, "replay job")?;
     let work = job_path.parent().context("replay job has no directory")?;
-    let output = analyze_archive(&work.join("capture.tar.zst"), work, job)?;
+    match job {
+        ReplayJob::Archive(job) => {
+            let output = analyze_archive(&work.join("capture.tar.zst"), work, job)?;
+            write_worker_result(work, &output)
+        }
+        ReplayJob::Retained(job) => {
+            let output = analyze_retained_job(job)?;
+            write_worker_result(work, &output)
+        }
+    }
+}
+
+fn write_worker_result(work: &Path, result: &impl Serialize) -> Result<()> {
     let destination = File::options()
         .write(true)
         .create_new(true)
@@ -732,8 +909,140 @@ pub fn run_worker(job_path: &Path) -> Result<()> {
         output: destination,
         remaining: MAX_RESULT_BYTES,
     });
-    serde_json::to_writer(&mut writer, &output).context("encode bounded replay result")?;
+    serde_json::to_writer(&mut writer, result).context("encode bounded replay result")?;
     writer.flush()?;
+    Ok(())
+}
+
+fn analyze_retained_job(job: RetainedWorkerJob) -> Result<RetainedReplayResult> {
+    let redis = RedisState::from_env()?.context("Retained waveforms are not configured")?;
+    let saved = redis_saved::get(&redis, &job.capture_id, job.capture_generation)?;
+    let capture: TuneResult = serde_json::from_str(&saved.json).context("decode saved capture")?;
+    let retained = redis_saved::load_waveforms(&redis, &job.capture_id, job.capture_generation)?
+        .context("No retained waveforms for this saved capture")?;
+    let tune = analyze_retained(&retained.input, &capture, &job)?;
+    let orbit = job
+        .orbit
+        .map(|range| {
+            let orbit = range.slice()?;
+            if let Some(page) = project_retained_orbit(&retained, &capture, orbit)? {
+                Ok(Some(page))
+            } else {
+                recent::read_saved_orbit_redis(&redis, &job.capture_id, orbit)
+            }
+        })
+        .transpose()?
+        .flatten();
+    Ok(RetainedReplayResult {
+        retained: RetainedProvenance {
+            id: job.capture_id,
+            generation: job.capture_generation,
+            configuration_revision: job.settings.revision,
+            threshold_override: job.settings.spec.quality.beam_threshold_override,
+            private_spec: job.private_spec,
+            waveform_sha256: retained.sha256,
+            waveforms: retained.status,
+        },
+        tune,
+        orbit,
+    })
+}
+
+pub(crate) fn project_retained_orbit(
+    retained: &redis_saved::RetainedWaveforms,
+    capture: &TuneResult,
+    orbit: recent::OrbitSlice,
+) -> Result<Option<recent::Page>> {
+    let Some(policy) = &retained.policy else {
+        return Ok(None);
+    };
+    if retained.sources.is_empty() || retained.calibration.is_none() {
+        return Ok(None);
+    }
+    recent::project_retained_orbit(
+        &retained.input,
+        &retained.sources,
+        retained.calibration.as_ref(),
+        policy,
+        retained.optics.as_deref(),
+        capture,
+        orbit,
+    )
+}
+
+fn analyze_retained(
+    input: &SpillInput,
+    recorded: &TuneResult,
+    job: &RetainedWorkerJob,
+) -> Result<TuneResult> {
+    ensure!(
+        input.schema_version == 1
+            && input.acquisition_id == recorded.acquisition_id
+            && input.source_time_ms == recorded.source_time_ms
+            && input.synthetic == recorded.synthetic
+            && recorded.acquisition_id == job.capture_id
+            && recorded.generation == job.capture_generation
+            && recorded.configuration_revision == job.settings.revision,
+        "retained waveforms disagree with the selected saved capture"
+    );
+    ensure!(
+        job.private_spec || job.settings.spec == recorded.effective_spec,
+        "recorded replay settings disagree with the selected saved capture"
+    );
+    let sources: Vec<_> = input.traces.iter().map(SourceProvenance::from).collect();
+    verify_retained_sources(&recorded.sources, &sources)?;
+
+    let start = Instant::now();
+    job.settings.spec.validate()?;
+    let planes = analysis::analyze(input, &job.settings.spec);
+    Ok(TuneResult {
+        schema_version: 1,
+        algorithm: ANALYSIS_VERSION.into(),
+        software_version: software_version(),
+        generation: job.generation,
+        acquisition_id: input.acquisition_id.clone(),
+        source_time_ms: input.source_time_ms,
+        processed_at_ms: now_ms(),
+        configuration_revision: job.settings.revision,
+        result_kind: RETAINED_REPLAY_KIND.into(),
+        synthetic: input.synthetic,
+        processing_ms: start.elapsed().as_millis() as u64,
+        superseded_acquisitions: recorded.superseded_acquisitions,
+        effective_spec: job.settings.spec.clone(),
+        // The private spec applies to the full-spill estimator. Preserve the
+        // independent injection measurement and its original evidence.
+        injection: recorded.injection.clone(),
+        sources,
+        planes,
+        warnings: input.warnings.clone(),
+    })
+}
+
+fn verify_retained_sources(
+    recorded: &[SourceProvenance],
+    loaded: &[SourceProvenance],
+) -> Result<()> {
+    let by_id: BTreeMap<_, _> = recorded.iter().map(|s| (s.id.as_str(), s)).collect();
+    ensure!(
+        recorded.len() == loaded.len() && recorded.len() == by_id.len(),
+        "retained source inventory disagrees with the saved capture"
+    );
+    let mut matched = std::collections::BTreeSet::new();
+    for source in loaded {
+        let expected = by_id
+            .get(source.id.as_str())
+            .with_context(|| format!("unexpected retained source {}", source.id))?;
+        ensure!(
+            matched.insert(source.id.as_str())
+                && expected.source_key == source.source_key
+                && expected.source_stream_id == source.source_stream_id
+                && expected.sample_count == source.sample_count
+                && expected.intensity_stream_id == source.intensity_stream_id
+                && expected.intensity_sample_count == source.intensity_sample_count,
+            "retained source {} disagrees with the saved capture",
+            source.id
+        );
+    }
     Ok(())
 }
 

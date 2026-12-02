@@ -1,0 +1,20 @@
+# Apply after tune-history-compose.yml and recent-injections-seed.yml.
+services:
+  history:
+    environment:
+      TBT_TUNE_STATE_REDIS_URL_FILE: /run/secrets/tune-state.redis-url
+    volumes:
+      - type: bind
+        source: ${TUNE_STATE_REDIS_CREDENTIALS:?set the private credential directory}/reader.url
+        target: /run/secrets/tune-state.redis-url
+        read_only: true
+        bind: {create_host_path: false}
+  recent-seed:
+    environment:
+      TBT_TUNE_STATE_REDIS_URL_FILE: /run/secrets/tune-state.redis-url
+    volumes:
+      - type: bind
+        source: ${TUNE_STATE_REDIS_CREDENTIALS:?set the private credential directory}/writer.url
+        target: /run/secrets/tune-state.redis-url
+        read_only: true
+        bind: {create_host_path: false}

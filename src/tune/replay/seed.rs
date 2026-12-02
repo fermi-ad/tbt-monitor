@@ -25,6 +25,7 @@ use crate::archive::storage::{early_intensity_evidence, verify_archive_prefixes}
 use crate::tune::history::{self, GetError};
 use crate::tune::recent::{self, BeamShot, MAX_ORBIT_TURN};
 use crate::tune::recent_feed::{OrbitCalibration, bpm_layout};
+use crate::tune::redis_state::{KEY_PREFIX, RedisState};
 use crate::tune::runtime::{SourceConfig, atomic_json};
 use crate::tune::{
     InjectionModes, SourceProvenance, SpillInput, TraceInput, TuneResult, injection,
@@ -245,8 +246,11 @@ struct SeededShot {
 }
 
 impl SeededShot {
-    fn publish(&self, state: &Path) -> Result<()> {
-        recent::upsert_shot_with_early(state, &self.shot, &self.early)?;
+    fn publish(&self, state: &Path, redis: Option<&RedisState>) -> Result<()> {
+        match redis {
+            Some(redis) => recent::upsert_shot_redis(redis, &self.shot, &self.early)?,
+            None => recent::upsert_shot_with_early(state, &self.shot, &self.early)?,
+        }
         // Only a completed scan may advance the durable archive checkpoint.
         ensure!(
             !self.retry_exact_reads,
@@ -427,7 +431,12 @@ fn build_shot(
     })
 }
 
-fn restore_trajectories(state: &Path, saved: &Path, seen: &mut HashMap<String, u64>) -> Result<()> {
+fn restore_trajectories(
+    state: &Path,
+    redis: Option<&RedisState>,
+    saved: &Path,
+    seen: &mut HashMap<String, u64>,
+) -> Result<()> {
     let mut cursor = None;
     let mut current = HashMap::new();
     loop {
@@ -441,7 +450,10 @@ fn restore_trajectories(state: &Path, saved: &Path, seen: &mut HashMap<String, u
                 };
                 let result: TuneResult = serde_json::from_str(&capture.json)?;
                 if !result.synthetic {
-                    recent::update_trajectory(state, &result)?;
+                    match redis {
+                        Some(redis) => recent::update_trajectory_redis(redis, &result)?,
+                        None => recent::update_trajectory(state, &result)?,
+                    }
                 }
             }
             current.insert(entry.id, entry.generation);
@@ -481,6 +493,7 @@ impl SeedOptions {
 }
 
 pub fn run(options: SeedOptions) -> Result<()> {
+    let redis = RedisState::from_env()?;
     let inventory = SourceConfig::load(&options.sources)?;
     let calibration = OrbitCalibration::load(&options.orbit_calibration).unwrap_or_else(|error| {
         eprintln!("recent archive orbit calibration unavailable: {error:#}");
@@ -488,20 +501,27 @@ pub fn run(options: SeedOptions) -> Result<()> {
     });
     let remote = options.remote()?;
     let mut seen = HashMap::new();
-    let mut verified = Checkpoint::default();
     let seed_dir = options.state_dir.join("recent-injections");
-    let checkpoint = seed_dir.join(if options.recover_exact_intensity {
-        "archive-exact-intensity-seed.json"
+    let name = if options.recover_exact_intensity {
+        "archive-exact-intensity-seed"
     } else {
-        "archive-seed.json"
-    });
-    if checkpoint.exists() && seed_dir.join("history.sqlite").is_file() {
-        verified = read_json(
+        "archive-seed"
+    };
+    let checkpoint = seed_dir.join(format!("{name}.json"));
+    let checkpoint_key = format!("recent:{name}");
+    let mut verified = if let Some(redis) = &redis {
+        redis
+            .get_json::<Checkpoint>(&checkpoint_key)?
+            .unwrap_or_default()
+    } else if checkpoint.exists() && options.state_dir.join(recent::DATABASE_FILE).is_file() {
+        read_json(
             File::open(&checkpoint)?,
             128 * 1024,
             "recent archive checkpoint",
-        )?;
-    }
+        )?
+    } else {
+        Checkpoint::default()
+    };
     ensure!(
         options.poll_seconds == 0 || options.poll_seconds >= 5,
         "poll interval must be at least five seconds"
@@ -581,7 +601,7 @@ pub fn run(options: SeedOptions) -> Result<()> {
                         &calibration,
                         options.recover_exact_intensity,
                     )?
-                    .publish(&options.state_dir)
+                    .publish(&options.state_dir, redis.as_ref())
                 })();
                 match seed {
                     Ok(()) => {
@@ -590,7 +610,14 @@ pub fn run(options: SeedOptions) -> Result<()> {
                             .insert(item.record.event_id, item.record.sha256);
                         added += 1;
                         // A successful row is durable before its cursor. Repeating it after a crash is idempotent.
-                        atomic_json(&checkpoint, &verified)?;
+                        if let Some(redis) = &redis {
+                            redis::cmd("SET")
+                                .arg(format!("{KEY_PREFIX}{checkpoint_key}"))
+                                .arg(serde_json::to_vec(&verified)?)
+                                .exec(&mut redis.connect()?)?;
+                        } else {
+                            atomic_json(&checkpoint, &verified)?;
+                        }
                     }
                     Err(e) => {
                         eprintln!("recent archive {}: {e:#}", item.record.event_id);
@@ -615,11 +642,13 @@ pub fn run(options: SeedOptions) -> Result<()> {
             Ok(())
         })();
         // A remote archive outage must not prevent exact saved generations from attaching.
-        let saved = options
-            .saved_state_dir
-            .as_deref()
-            .unwrap_or(&options.state_dir);
-        let saved_pass = restore_trajectories(&options.state_dir, saved, &mut seen);
+        let saved_pass = match &options.saved_state_dir {
+            Some(saved) => {
+                restore_trajectories(&options.state_dir, redis.as_ref(), saved, &mut seen)
+            }
+            None if redis.is_some() => Ok(()), // Redis commits attach their own trajectories.
+            None => restore_trajectories(&options.state_dir, None, &options.state_dir, &mut seen),
+        };
         if options.poll_seconds == 0 {
             return archive_pass.and(saved_pass);
         }
@@ -968,7 +997,7 @@ mod tests {
         );
         assert!(method.source("VP103", &entry).is_none());
         seeded.retry_exact_reads = retry;
-        assert!(seeded.publish(&options.state_dir).is_err());
+        assert!(seeded.publish(&options.state_dir, None).is_err());
         assert!(recent::contains_shot(&options.state_dir, &item.record.event_id).unwrap());
     }
 }

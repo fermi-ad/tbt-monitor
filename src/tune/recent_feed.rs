@@ -15,6 +15,7 @@ use super::injection::{self, EarlyTuneTrajectory};
 use super::injection_modes::ModeReader;
 use super::injection_output::MeasuredInput;
 use super::recent::{self, BeamShot, MAX_ORBIT_TURN};
+use super::redis_state::RedisState;
 use super::runtime::{Source, SourceConfig};
 use super::{InjectionModes, SourceProvenance, SpillInput, TraceInput};
 use crate::archive::gate::{self, GateTrace};
@@ -25,7 +26,7 @@ const POLICY_PATH: &str = "/app/config/archive-policy.json";
 
 /// Named fleet calibration from the same generated digitizer configuration as
 /// the adapter. Keep the exact file digest with the historical measurement.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OrbitCalibration {
     pub sha256: String,
     // BPM -> (owner digitizer, offset in mm, mm per raw unit).
@@ -34,6 +35,12 @@ pub struct OrbitCalibration {
 
 impl OrbitCalibration {
     pub fn load(path: &Path) -> Result<Self> {
+        let bytes =
+            fs::read(path).with_context(|| format!("read orbit calibration {}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
         struct Fleet {
             nodes: BTreeMap<String, Node>,
@@ -52,10 +59,7 @@ impl OrbitCalibration {
             method: String,
             coeffs: Vec<f32>,
         }
-        let bytes =
-            fs::read(path).with_context(|| format!("read orbit calibration {}", path.display()))?;
-        let config: Fleet =
-            serde_json::from_slice(&bytes).context("read fleet BPM calibrations")?;
+        let config: Fleet = serde_json::from_slice(bytes).context("read fleet BPM calibrations")?;
         let mut linear = HashMap::new();
         let mut seen = std::collections::HashSet::new();
         for (board, node) in config.nodes {
@@ -77,7 +81,7 @@ impl OrbitCalibration {
             }
         }
         Ok(Self {
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
             linear,
         })
     }
@@ -295,6 +299,21 @@ fn orbit_samples(trace: &TraceInput, offset: f32, slope: f32) -> Vec<f32> {
         .collect()
 }
 
+pub(super) fn retained_beam_shot(
+    input: &SpillInput,
+    sources: &[Source],
+    calibration: Option<&OrbitCalibration>,
+    policy: &ArchivePolicy,
+    optics: Option<&[u8]>,
+) -> Option<(BeamShot, EarlyTuneTrajectory)> {
+    let inventory = Inventory::new(sources.to_vec(), calibration.cloned(), policy.clone());
+    let proof = input.injection_modes.as_ref()?;
+    let modes = injection::checked_modes(input, proof, policy);
+    let shot = inventory.beam_shot(input, &modes)?;
+    let early = injection::early_trajectory_retained(input, &modes, optics);
+    Some((shot, early))
+}
+
 #[derive(Clone)]
 pub(super) struct RecentFeed {
     captures: mpsc::SyncSender<Arc<MeasuredInput>>,
@@ -302,6 +321,7 @@ pub(super) struct RecentFeed {
 
 impl RecentFeed {
     pub(super) fn start(state: PathBuf, config: &SourceConfig) -> Result<Self> {
+        let redis = RedisState::from_env()?;
         let policy_path = std::env::var_os("TBT_RECENT_ARCHIVE_POLICY")
             .map_or_else(|| PathBuf::from(POLICY_PATH), PathBuf::from);
         let policy = ArchivePolicy::load(&policy_path)
@@ -342,9 +362,14 @@ impl RecentFeed {
                 for input in receiver {
                     if let Some((shot, early)) =
                         inventory.capture(&input, additional_reader.as_ref())
-                        && let Err(error) = recent::upsert_shot_with_early(&state, &shot, &early)
                     {
-                        eprintln!("Recent injection {} could not be saved: {error:#}", shot.id);
+                        let saved = match &redis {
+                            Some(redis) => recent::upsert_shot_redis(redis, &shot, &early),
+                            None => recent::upsert_shot_with_early(&state, &shot, &early),
+                        };
+                        if let Err(error) = saved {
+                            eprintln!("Recent injection {} could not be saved: {error:#}", shot.id);
+                        }
                     }
                 }
             })?;

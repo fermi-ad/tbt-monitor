@@ -360,10 +360,14 @@ fn merge_partial_recovery<'a>(
     let Some(previous) = previous else {
         return Ok(Cow::Borrowed(payload));
     };
+    merge_partial_payload(&previous, payload)
+}
+
+fn merge_partial_payload<'a>(previous: &str, payload: &'a str) -> Result<Cow<'a, str>> {
     if previous == payload {
         return Ok(Cow::Borrowed(payload));
     }
-    let old: EarlyTuneTrajectory = serde_json::from_str(&previous)?;
+    let old: EarlyTuneTrajectory = serde_json::from_str(previous)?;
     let mut new: EarlyTuneTrajectory = serde_json::from_str(payload)?;
     for (plane, next) in &mut new {
         for (point, prior) in next
@@ -412,7 +416,15 @@ fn store_summary(
     }
 }
 
-fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> Result<()> {
+struct PreparedBeam {
+    keys: Keys,
+    evidence: ProfileEvidence,
+    width: usize,
+    orbit: Vec<u8>,
+    early: Option<(String, ProfileEvidence)>,
+}
+
+fn prepare_beam(shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> Result<PreparedBeam> {
     validate_id(&shot.id, shot.source_time_ms)?;
     let keys = position_keys(&shot.sources)?;
     let evidence = match shot.orbit_evidence.as_str() {
@@ -422,7 +434,6 @@ fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> R
         _ => bail!("unrecognized recent orbit beam evidence"),
     };
     let (width, orbit) = encode_orbit(shot)?;
-    let layout = serde_json::to_string(&shot.bpms)?;
     if let Some(injection) = &shot.injection {
         ensure!(
             injection.acquisition_id == shot.id && injection.source_time_ms == shot.source_time_ms,
@@ -447,6 +458,24 @@ fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> R
             Ok((encode_early_tunes(trajectory)?, rank))
         })
         .transpose()?;
+    Ok(PreparedBeam {
+        keys,
+        evidence,
+        width,
+        orbit,
+        early,
+    })
+}
+
+fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> Result<()> {
+    let PreparedBeam {
+        keys,
+        evidence,
+        width,
+        orbit,
+        early,
+    } = prepare_beam(shot, early)?;
+    let layout = serde_json::to_string(&shot.bpms)?;
     write(dir, |tx| {
         let Some(id) = associate(tx, &shot.id, shot.source_time_ms, &keys)? else {
             return Ok(false);
@@ -509,13 +538,16 @@ fn encode_early_tunes(trajectory: &EarlyTuneTrajectory) -> Result<String> {
 
 /// Purely numerical completions cannot confirm an injection. Unmatched
 /// completions wait in their own bounded set and do not occupy display slots.
-pub fn update_trajectory(dir: &Path, result: &TuneResult) -> Result<()> {
-    if result.synthetic
-        || !matches!(
+fn trajectory_eligible(result: &TuneResult) -> bool {
+    !result.synthetic
+        && matches!(
             result.result_kind.as_str(),
             "live" | "reanalysis" | "source_refresh" | "restored"
         )
-    {
+}
+
+pub fn update_trajectory(dir: &Path, result: &TuneResult) -> Result<()> {
+    if !trajectory_eligible(result) {
         return Ok(());
     }
     validate_id(&result.acquisition_id, result.source_time_ms)?;
@@ -599,169 +631,143 @@ fn preferred_profile<'a>(
     Ok(("{}", None, None))
 }
 
-pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) -> Result<Read> {
-    read_query(dir, limit, orbit, known, false)
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Profiles {
+    current: Option<(i32, String)>,
+    legacy: Option<(i32, String)>,
+    /// Paired evidence label followed by its original JSON payload.
+    paired: Option<(String, String)>,
 }
 
-/// A standalone replay names an existing recording. Report an incorrect
-/// path or an uninitialized store instead of the live sidecar's cold-start page.
-pub fn read_saved(dir: &Path, limit: usize, orbit: OrbitSlice) -> Result<Page> {
-    match read_query(dir, limit, orbit, None, true)? {
-        Read::Page(page) => Ok(page),
-        Read::Unchanged(_) => unreachable!("a first read always returns a page"),
+impl Profiles {
+    fn preferred(
+        &self,
+        current: &'static str,
+        legacy: &'static str,
+    ) -> Result<(&str, Option<&'static str>, Option<&'static str>)> {
+        let profile = |entry: &Option<(i32, String)>| entry.as_ref().map(|(rank, _)| *rank);
+        preferred_profile(
+            (
+                self.current.as_ref().map(|(_, value)| value.as_str()),
+                profile(&self.current),
+                current,
+            ),
+            (
+                self.legacy.as_ref().map(|(_, value)| value.as_str()),
+                profile(&self.legacy),
+                legacy,
+            ),
+            (
+                self.paired.as_ref().map(|(_, value)| value.as_str()),
+                self.paired.as_ref().map(|(evidence, _)| evidence.as_str()),
+            ),
+        )
     }
 }
 
-fn read_query(
-    dir: &Path,
-    limit: usize,
-    orbit: OrbitSlice,
-    known: Option<&str>,
-    require_saved: bool,
-) -> Result<Read> {
-    ensure!(
-        (1..=CAPACITY).contains(&limit),
-        "limit must be 1 through 200"
-    );
-    let (start, length) = orbit.slots()?;
-    let include_counts = matches!(orbit, OrbitSlice::Turn(_) | OrbitSlice::Range { .. });
-    let slice = if let OrbitSlice::Range { start, end } = orbit {
-        format!("{start}-{end}")
-    } else {
-        start.to_string()
-    };
-    let unavailable = || {
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct OrbitRecord {
+    evidence: String,
+    calibration: Option<String>,
+    layout: Layout,
+    width: usize,
+    // Only the Redis metadata needs the length and digest of the entire blob.
+    bytes: usize,
+    sha256: String,
+}
+
+impl OrbitRecord {
+    fn row_bytes(&self) -> Result<usize> {
         ensure!(
-            !require_saved,
-            "No saved recent injection history at {}",
-            dir.join(DATABASE_FILE).display()
-        );
-        Ok(empty_page(limit, &slice, known))
-    };
-    let Some(mut db) = reader(dir)? else {
-        return unavailable();
-    };
-    let tx = db.transaction()?;
-    if !has_schema(&tx)? {
-        return unavailable();
-    }
-    let (epoch, count): (String, u64) = tx.query_row(
-        "SELECT epoch,revision FROM meta WHERE singleton=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let revision = format!("{epoch}:{count}:{limit}:{slice}:paired-v1");
-    if known == Some(&revision) {
-        return Ok(Read::Unchanged(revision));
-    }
-    let (legacy_early_columns, legacy_early_join) = if has_table(&tx, "early_tunes")? {
-        (
-            "early_tunes.rank,early_tunes.trajectory",
-            "LEFT JOIN early_tunes USING(id)",
-        )
-    } else {
-        ("NULL,NULL", "")
-    };
-    let has_profiles = has_table(&tx, "injection_profiles")?;
-    let (profile_columns, profile_joins) = if has_profiles {
-        (
-            "fixed.rank,fixed.payload,early.rank,early.payload",
-            "LEFT JOIN injection_profiles AS fixed ON fixed.id=shots.id AND fixed.algorithm=?4
-             LEFT JOIN injection_profiles AS early ON early.id=shots.id AND early.algorithm=?5",
-        )
-    } else {
-        ("NULL,NULL,NULL,NULL", "")
-    };
-    let has_paired = has_table(&tx, "archive_paired_profiles")?;
-    let (paired_columns, paired_joins) = if has_paired {
-        (
-            "paired_fixed.payload,paired_fixed.evidence,paired_early.payload,paired_early.evidence",
-            "LEFT JOIN archive_paired_profiles AS paired_fixed ON paired_fixed.id=shots.id AND paired_fixed.algorithm=?4
-             LEFT JOIN archive_paired_profiles AS paired_early ON paired_early.id=shots.id AND paired_early.algorithm=?5",
-        )
-    } else {
-        ("NULL,NULL,NULL,NULL", "")
-    };
-    let mut stmt = tx.prepare(&format!(
-        "SELECT shots.id,source_ms,shots.evidence,calibration,layout,summary,shots.trajectory,width,
-                substr(orbit,1+?1*width*4,?2*width*4),summary_rank,{legacy_early_columns},
-                {profile_columns},{paired_columns}
-         FROM shots {legacy_early_join} {profile_joins} {paired_joins} WHERE shots.evidence IS NOT NULL
-         ORDER BY source_ms DESC,shots.id DESC LIMIT ?3"
-    ))?;
-    let mut rows = if has_profiles || has_paired {
-        stmt.query(params![
-            start,
-            length,
-            limit,
-            ALGORITHM,
-            EARLY_TUNE_ALGORITHM
-        ])?
-    } else {
-        stmt.query(params![start, length, limit])?
-    };
-    let mut layouts: Vec<Layout> = Vec::new();
-    let mut bpms: Layout = [("H".into(), vec![]), ("V".into(), vec![])].into();
-    let mut shots = Vec::new();
-    while let Some(row) = rows.next()? {
-        let layout: Layout = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
-        let (summary, fixed_algorithm, fixed_evidence) = preferred_profile(
-            (row.get_ref(13)?.as_str_or_null()?, row.get(12)?, ALGORITHM),
-            (
-                row.get_ref(5)?.as_str_or_null()?,
-                row.get(9)?,
-                LEGACY_ALGORITHM,
-            ),
-            (
-                row.get_ref(16)?.as_str_or_null()?,
-                row.get_ref(17)?.as_str_or_null()?,
-            ),
-        )?;
-        let mut tunes: ByPlane<ShortTune> = serde_json::from_str(summary)?;
-        let mut trajectories: ByPlane<Trajectory> =
-            serde_json::from_str(row.get_ref(6)?.as_str_or_null()?.unwrap_or("{}"))?;
-        let width: usize = row.get(7)?;
-        ensure!(
-            (1..=120).contains(&width) && layout.values().map(Vec::len).sum::<usize>() == width,
+            (1..=120).contains(&self.width)
+                && self.layout.len() == 2
+                && self.layout.contains_key("H")
+                && self.layout.contains_key("V")
+                && self.layout.values().map(Vec::len).sum::<usize>() == self.width,
             "invalid recent history width"
         );
-        let (mut values, mut counts) = project_orbit(row.get_ref(8)?.as_blob()?, width, length)?;
-        let orbit_evidence: String = row.get(2)?;
+        Ok(self.width * size_of::<f32>())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Record {
+    id: String,
+    source_ms: u64,
+    orbit: Option<OrbitRecord>,
+    fixed: Profiles,
+    early: Profiles,
+    generation: Option<u64>,
+    trajectory: Option<String>,
+    aliases: BTreeSet<String>,
+    positions: Keys,
+}
+
+impl Record {
+    fn pending(id: &str, source_ms: u64) -> Self {
+        Self {
+            id: id.into(),
+            source_ms,
+            orbit: None,
+            fixed: Profiles::default(),
+            early: Profiles::default(),
+            generation: None,
+            trajectory: None,
+            aliases: BTreeSet::new(),
+            positions: Keys::new(),
+        }
+    }
+}
+
+struct Projection {
+    bpms: Layout,
+    shots: Vec<(Shot, Layout)>,
+}
+
+impl Projection {
+    fn new() -> Self {
+        Self {
+            bpms: [("H".into(), vec![]), ("V".into(), vec![])].into(),
+            shots: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        record: Record,
+        bytes: &[u8],
+        length: usize,
+        include_counts: bool,
+    ) -> Result<()> {
+        let orbit = record.orbit.context("missing confirmed orbit metadata")?;
+        orbit.row_bytes()?;
+        let layout = orbit.layout;
+        let (summary, fixed_algorithm, fixed_evidence) =
+            record.fixed.preferred(ALGORITHM, LEGACY_ALGORITHM)?;
+        let mut tunes: ByPlane<ShortTune> = serde_json::from_str(summary)?;
+        let mut trajectories: ByPlane<Trajectory> =
+            serde_json::from_str(record.trajectory.as_deref().unwrap_or("{}"))?;
+        let (mut values, mut counts) = project_orbit(bytes, orbit.width, length)?;
         // Legacy orbit blobs included HP201 under the ring-wide witness gate.
         // Retain the physical slot, but publish it only with per-BPM evidence.
         if !matches!(
-            orbit_evidence.as_str(),
+            orbit.evidence.as_str(),
             ARCHIVE_PAIRED_INTENSITY | "live_paired_intensity"
-        ) && let Some(i) = layout
-            .get("H")
-            .and_then(|ids| ids.iter().position(|b| b == "HP201"))
+        ) && let Some(i) = layout["H"].iter().position(|b| b == "HP201")
         {
             values[i] = None;
             counts[i] = 0;
         }
-        let (early, early_algorithm, early_evidence) = preferred_profile(
-            (
-                row.get_ref(15)?.as_str_or_null()?,
-                row.get(14)?,
-                EARLY_TUNE_ALGORITHM,
-            ),
-            (
-                row.get_ref(11)?.as_str_or_null()?,
-                row.get(10)?,
-                LEGACY_EARLY_TUNE_ALGORITHM,
-            ),
-            (
-                row.get_ref(18)?.as_str_or_null()?,
-                row.get_ref(19)?.as_str_or_null()?,
-            ),
-        )?;
+        let (early, early_algorithm, early_evidence) = record
+            .early
+            .preferred(EARLY_TUNE_ALGORITHM, LEGACY_EARLY_TUNE_ALGORITHM)?;
         let mut early: EarlyTuneTrajectory = serde_json::from_str(early)?;
         let mut values = values.into_iter();
         let mut counts = counts.into_iter();
         let mut planes = ByPlane::new();
         for name in ["H", "V"] {
-            let ids = layout.get(name).context("invalid recent history layout")?;
-            let dest = bpms.get_mut(name).unwrap();
+            let ids = &layout[name];
+            let dest = self.bpms.get_mut(name).unwrap();
             for id in ids {
                 if !dest.contains(id) {
                     dest.push(id.clone())
@@ -786,48 +792,349 @@ fn read_query(
                 },
             );
         }
-        shots.push(Shot {
-            id: row.get(0)?,
-            source_time_ms: row.get(1)?,
-            orbit_evidence,
-            calibration_sha256: row.get(3)?,
-            fixed_tune_algorithm: fixed_algorithm,
-            fixed_tune_evidence: fixed_evidence,
-            early_tune_algorithm: early_algorithm,
-            early_tune_evidence: early_evidence,
-            planes,
-        });
-        layouts.push(layout);
+        self.shots.push((
+            Shot {
+                id: record.id,
+                source_time_ms: record.source_ms,
+                orbit_evidence: orbit.evidence,
+                calibration_sha256: orbit.calibration,
+                fixed_tune_algorithm: fixed_algorithm,
+                fixed_tune_evidence: fixed_evidence,
+                early_tune_algorithm: early_algorithm,
+                early_tune_evidence: early_evidence,
+                planes,
+            },
+            layout,
+        ));
+        Ok(())
     }
-    // The latest named layout supplies the order. Remap older layouts by BPM
-    // identity when inventory has changed, preserving missing slots as gaps.
-    for (shot, layout) in shots.iter_mut().zip(layouts) {
-        for (plane, data) in &mut shot.planes {
-            if bpms[plane] != layout[plane] {
-                let indices: BTreeMap<_, _> = layout[plane]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, id)| (id, index))
-                    .collect();
-                if !data.orbit_counts.is_empty() {
-                    data.orbit_counts = bpms[plane]
-                        .iter()
-                        .map(|id| indices.get(id).map_or(0, |&i| data.orbit_counts[i]))
-                        .collect();
+
+    fn finish(self, revision: String) -> Page {
+        // The latest named layout supplies the order. Remap older layouts by BPM
+        // identity when inventory has changed, preserving missing slots as gaps.
+        let Self { bpms, shots } = self;
+        let shots = shots
+            .into_iter()
+            .rev()
+            .map(|(mut shot, layout)| {
+                for (plane, data) in &mut shot.planes {
+                    if bpms[plane] != layout[plane] {
+                        let indices: BTreeMap<_, _> = layout[plane]
+                            .iter()
+                            .enumerate()
+                            .map(|(index, id)| (id, index))
+                            .collect();
+                        if !data.orbit_counts.is_empty() {
+                            data.orbit_counts = bpms[plane]
+                                .iter()
+                                .map(|id| indices.get(id).map_or(0, |&i| data.orbit_counts[i]))
+                                .collect();
+                        }
+                        data.orbit = bpms[plane]
+                            .iter()
+                            .map(|id| indices.get(id).and_then(|&i| data.orbit[i]))
+                            .collect();
+                    }
                 }
-                data.orbit = bpms[plane]
-                    .iter()
-                    .map(|id| indices.get(id).and_then(|&i| data.orbit[i]))
-                    .collect();
-            }
+                shot
+            })
+            .collect();
+        Page {
+            revision,
+            bpms,
+            shots,
         }
     }
-    shots.reverse();
-    Ok(Read::Page(Page {
-        revision,
-        bpms,
-        shots,
-    }))
+}
+
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Recent(usize),
+    Saved(&'a str),
+    Import,
+}
+
+impl Selection<'_> {
+    fn limit(self) -> usize {
+        match self {
+            Self::Recent(limit) => limit,
+            Self::Saved(_) => 1,
+            Self::Import => 2 * CAPACITY,
+        }
+    }
+}
+
+fn slice_id(orbit: OrbitSlice, start: usize) -> String {
+    match orbit {
+        OrbitSlice::Range { start, end } => format!("{start}-{end}"),
+        _ => start.to_string(),
+    }
+}
+
+/// Pass each existing row and its requested orbit bytes to the common
+/// projection. Migration takes the full orbit and each original fit variant.
+fn visit_sql_rows(
+    tx: &Transaction<'_>,
+    select: Selection<'_>,
+    start: usize,
+    length: usize,
+    mut visit: impl FnMut(Record, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    let (legacy_early_columns, legacy_early_join) = if has_table(tx, "early_tunes")? {
+        (
+            "early_tunes.rank,early_tunes.trajectory",
+            "LEFT JOIN early_tunes USING(id)",
+        )
+    } else {
+        ("NULL,NULL", "")
+    };
+    let (profile_columns, profile_joins) = if has_table(tx, "injection_profiles")? {
+        (
+            "fixed.rank,fixed.payload,early.rank,early.payload",
+            "LEFT JOIN injection_profiles AS fixed ON fixed.id=shots.id AND fixed.algorithm=?4
+             LEFT JOIN injection_profiles AS early ON early.id=shots.id AND early.algorithm=?5",
+        )
+    } else {
+        ("NULL,NULL,NULL,NULL", "")
+    };
+    let (paired_columns, paired_joins) = if has_table(tx, "archive_paired_profiles")? {
+        (
+            "paired_fixed.payload,paired_fixed.evidence,paired_early.payload,paired_early.evidence",
+            "LEFT JOIN archive_paired_profiles AS paired_fixed ON paired_fixed.id=shots.id AND paired_fixed.algorithm=?4
+             LEFT JOIN archive_paired_profiles AS paired_early ON paired_early.id=shots.id AND paired_early.algorithm=?5",
+        )
+    } else {
+        ("NULL,NULL,NULL,NULL", "")
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT shots.id,source_ms,shots.evidence,calibration,layout,summary,shots.trajectory,width,
+                substr(orbit,1+?1*width*4,?2*width*4),summary_rank,{legacy_early_columns},
+                {profile_columns},{paired_columns},generation
+         FROM shots {legacy_early_join} {profile_joins} {paired_joins}
+         WHERE (?7 OR shots.evidence IS NOT NULL)
+           AND (?6 IS NULL OR shots.id=?6 OR shots.id=(SELECT id FROM aliases WHERE alias=?6))
+         ORDER BY source_ms DESC,shots.id DESC LIMIT ?3"
+    ))?;
+    let exact = match select {
+        Selection::Saved(id) => Some(id),
+        _ => None,
+    };
+    let importing = matches!(select, Selection::Import);
+    let mut rows = stmt.query(params![
+        start,
+        length,
+        select.limit(),
+        ALGORITHM,
+        EARLY_TUNE_ALGORITHM,
+        exact,
+        importing
+    ])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let evidence: Option<String> = row.get(2)?;
+        let bytes = if evidence.is_some() {
+            row.get_ref(8)?.as_blob()?
+        } else {
+            &[]
+        };
+        let orbit = evidence
+            .map(|evidence| -> Result<OrbitRecord> {
+                Ok(OrbitRecord {
+                    evidence,
+                    calibration: row.get(3)?,
+                    layout: serde_json::from_str(row.get_ref(4)?.as_str()?)?,
+                    width: row.get(7)?,
+                    bytes: bytes.len(),
+                    sha256: String::new(),
+                })
+            })
+            .transpose()?;
+        let ranked = |rank, payload| -> Result<Option<(i32, String)>> {
+            let Some(payload) = row.get::<_, Option<String>>(payload)? else {
+                return Ok(None);
+            };
+            Ok(Some((row.get(rank)?, payload)))
+        };
+        let paired = |evidence, payload| -> Result<Option<(String, String)>> {
+            let Some(payload) = row.get::<_, Option<String>>(payload)? else {
+                return Ok(None);
+            };
+            Ok(Some((row.get(evidence)?, payload)))
+        };
+        let mut record = Record {
+            id,
+            source_ms: row.get(1)?,
+            orbit,
+            fixed: Profiles {
+                current: ranked(12, 13)?,
+                legacy: ranked(9, 5)?,
+                paired: paired(17, 16)?,
+            },
+            early: Profiles {
+                current: ranked(14, 15)?,
+                legacy: ranked(10, 11)?,
+                paired: paired(19, 18)?,
+            },
+            generation: row.get(20)?,
+            trajectory: row.get(6)?,
+            aliases: BTreeSet::new(),
+            positions: Keys::new(),
+        };
+        if importing {
+            let mut aliases = tx.prepare_cached("SELECT alias FROM aliases WHERE id=?")?;
+            record.aliases = aliases
+                .query_map([&record.id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut positions =
+                tx.prepare_cached("SELECT name,source_key,entry_id FROM positions WHERE id=?")?;
+            record.positions = positions
+                .query_map([&record.id], |row| {
+                    Ok((row.get(0)?, [row.get(1)?, row.get(2)?]))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        visit(record, bytes)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) -> Result<Read> {
+    read_query(dir, Selection::Recent(limit), orbit, known, false)
+}
+
+/// A standalone replay names an existing recording. Report an incorrect
+/// path or an uninitialized store instead of the live sidecar's cold-start page.
+pub fn read_saved(dir: &Path, limit: usize, orbit: OrbitSlice) -> Result<Page> {
+    match read_query(dir, Selection::Recent(limit), orbit, None, true)? {
+        Read::Page(page) => Ok(page),
+        Read::Unchanged(_) => unreachable!("a first read always returns a page"),
+    }
+}
+
+pub fn read_saved_orbit(dir: &Path, id: &str, orbit: OrbitSlice) -> Result<Option<Page>> {
+    match read_query(dir, Selection::Saved(id), orbit, None, false)? {
+        Read::Page(page) => Ok((!page.shots.is_empty()).then_some(page)),
+        Read::Unchanged(_) => unreachable!("a first read always returns a page"),
+    }
+}
+
+/// Reconstruct a selected retained acquisition with the same witness gate
+/// and calibrated turn projection as the rolling feed. Mode evidence is
+/// always taken from the recorded input.
+pub(crate) fn project_retained_orbit(
+    input: &super::super::SpillInput,
+    sources: &[super::super::runtime::Source],
+    calibration: Option<&super::super::recent_feed::OrbitCalibration>,
+    policy: &crate::archive::runtime::ArchivePolicy,
+    optics: Option<&[u8]>,
+    result: &TuneResult,
+    orbit: OrbitSlice,
+) -> Result<Option<Page>> {
+    ensure!(
+        input.acquisition_id == result.acquisition_id
+            && input.source_time_ms == result.source_time_ms,
+        "retained orbit result identity mismatch"
+    );
+    policy.validate()?;
+    let (start, length) = orbit.slots()?;
+    let Some((mut shot, early)) =
+        super::super::recent_feed::retained_beam_shot(input, sources, calibration, policy, optics)
+    else {
+        return Ok(None);
+    };
+    shot.injection = result.injection.clone();
+    let PreparedBeam {
+        evidence,
+        width,
+        orbit: samples,
+        early,
+        ..
+    } = prepare_beam(&shot, Some(&early))?;
+    let mut record = Record::pending(&shot.id, shot.source_time_ms);
+    record.orbit = Some(OrbitRecord {
+        evidence: shot.orbit_evidence,
+        calibration: shot.calibration_sha256,
+        layout: shot.bpms,
+        width,
+        bytes: samples.len(),
+        sha256: String::new(),
+    });
+    if let Some(injection) = &shot.injection {
+        redis_backend::update_summary(&mut record, injection, evidence)?;
+    }
+    if let Some((payload, evidence)) = early {
+        record.early.update(evidence, &payload, false)?;
+    }
+    record.trajectory = Some(serde_json::to_string(&projected_trajectories(result))?);
+    let row_bytes = width * size_of::<f32>();
+    let offset = start * row_bytes;
+    let count = samples.len().saturating_sub(offset).min(length * row_bytes);
+    let bytes = if count == 0 {
+        &[]
+    } else {
+        &samples[offset..offset + count]
+    };
+    let mut projected = Projection::new();
+    projected.push(
+        record,
+        bytes,
+        length,
+        matches!(orbit, OrbitSlice::Turn(_) | OrbitSlice::Range { .. }),
+    )?;
+    Ok(Some(projected.finish(format!(
+        "saved:{}:{}:{}:paired-v1",
+        shot.id,
+        result.generation,
+        slice_id(orbit, start)
+    ))))
+}
+
+fn read_query(
+    dir: &Path,
+    select: Selection<'_>,
+    orbit: OrbitSlice,
+    known: Option<&str>,
+    require_saved: bool,
+) -> Result<Read> {
+    let limit = select.limit();
+    ensure!(
+        (1..=CAPACITY).contains(&limit),
+        "limit must be 1 through 200"
+    );
+    let (start, length) = orbit.slots()?;
+    let include_counts = matches!(orbit, OrbitSlice::Turn(_) | OrbitSlice::Range { .. });
+    let slice = slice_id(orbit, start);
+    let unavailable = || {
+        ensure!(
+            !require_saved,
+            "No saved recent injection history at {}",
+            dir.join(DATABASE_FILE).display()
+        );
+        Ok(empty_page(limit, &slice, known))
+    };
+    let Some(mut db) = reader(dir)? else {
+        return unavailable();
+    };
+    let tx = db.transaction()?;
+    if !has_schema(&tx)? {
+        return unavailable();
+    }
+    let (epoch, count): (String, u64) = tx.query_row(
+        "SELECT epoch,revision FROM meta WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let revision = format!("{epoch}:{count}:{limit}:{slice}:paired-v1");
+    if known == Some(&revision) {
+        return Ok(Read::Unchanged(revision));
+    }
+    let mut page = Projection::new();
+    visit_sql_rows(&tx, select, start, length, |record, bytes| {
+        page.push(record, bytes, length, include_counts)
+    })?;
+    Ok(Read::Page(page.finish(revision)))
 }
 
 /// The SQL projection can end before the requested last turn when an older
@@ -860,3 +1167,10 @@ fn project_orbit(
         .collect();
     Ok((mean, counts))
 }
+
+#[path = "redis_store.rs"]
+mod redis_backend;
+pub use redis_backend::read_redis;
+pub(crate) use redis_backend::{
+    import_redis, read_saved_orbit_redis, update_trajectory_redis, upsert_shot_redis,
+};

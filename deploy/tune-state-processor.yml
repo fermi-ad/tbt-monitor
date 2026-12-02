@@ -1,0 +1,11 @@
+# Apply to the running deliveryring-tune project's Compose stack.
+services:
+  tune-processor:
+    environment:
+      TBT_TUNE_STATE_REDIS_URL_FILE: /run/secrets/tune-state.redis-url
+    volumes:
+      - type: bind
+        source: ${TUNE_STATE_REDIS_CREDENTIALS:?set the private credential directory}/writer.url
+        target: /run/secrets/tune-state.redis-url
+        read_only: true
+        bind: {create_host_path: false}

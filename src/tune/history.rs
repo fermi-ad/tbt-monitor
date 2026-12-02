@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 
 use super::TuneResult;
 
+pub mod redis_saved;
+
 pub const MAX_RESULT_BYTES: usize = 30 * 1024 * 1024;
 pub const MAX_LIST_LIMIT: usize = 50;
 const MAX_ID_BYTES: usize = 512;
@@ -253,6 +255,18 @@ fn metadata_from_json(json: &str) -> Result<(CaptureMeta, bool)> {
     ))
 }
 
+fn result_entry(json: &str) -> Result<Entry> {
+    let (metadata, synthetic) = metadata_from_json(json)?;
+    let sha256 = digest(json.as_bytes());
+    Ok(Entry {
+        file: payload_name(&metadata, &sha256),
+        metadata,
+        synthetic,
+        bytes: json.len() as u64,
+        sha256,
+    })
+}
+
 fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -333,16 +347,59 @@ fn read_index(root: &Path) -> Result<Index> {
 }
 
 /// Newest acquisitions first. A later reanalysis does not make old beam fresh.
-fn newest(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| {
-        (b.metadata.source_time_ms, &b.metadata.id)
-            .cmp(&(a.metadata.source_time_ms, &a.metadata.id))
+fn newest(a: &CaptureMeta, b: &CaptureMeta) -> std::cmp::Ordering {
+    (b.source_time_ms, &b.id).cmp(&(a.source_time_ms, &a.id))
+}
+
+fn retain_entries<T>(mut entries: Vec<T>, policy: Policy, base: impl Fn(&T) -> &Entry) -> Vec<T> {
+    entries.sort_by(|a, b| newest(&base(a).metadata, &base(b).metadata));
+    let mut counts = [0usize; 2];
+    let mut bytes = [0u64; 2];
+    let mut full = [false; 2];
+    entries.retain(|entry| {
+        let entry = base(entry);
+        let (bucket, count_limit, byte_limit) = if entry.accepted() {
+            (0, policy.accepted_count, policy.accepted_bytes)
+        } else {
+            (1, policy.other_count, policy.other_bytes)
+        };
+        if full[bucket]
+            || counts[bucket] >= count_limit
+            || entry.bytes > byte_limit.saturating_sub(bytes[bucket])
+        {
+            full[bucket] = true;
+            return false;
+        }
+        counts[bucket] += 1;
+        bytes[bucket] += entry.bytes;
+        true
     });
+    entries
 }
 
 /// Read metadata only, with an exclusive cursor and optional exclusive time bound.
 pub fn list(
     state_dir: &Path,
+    cursor: Option<&Cursor>,
+    limit: usize,
+    before_ms: Option<u64>,
+) -> Result<Page> {
+    capture_page(
+        || {
+            Ok(read_index(&state_dir.join(HISTORY_DIR))?
+                .entries
+                .into_iter()
+                .map(|entry| entry.metadata)
+                .collect())
+        },
+        cursor,
+        limit,
+        before_ms,
+    )
+}
+
+fn capture_page(
+    load: impl FnOnce() -> Result<Vec<CaptureMeta>>,
     cursor: Option<&Cursor>,
     limit: usize,
     before_ms: Option<u64>,
@@ -354,20 +411,15 @@ pub fn list(
     if let Some(cursor) = cursor {
         validate_id(&cursor.id)?;
     }
-    let mut index = read_index(&state_dir.join(HISTORY_DIR))?;
-    newest(&mut index.entries);
-    let mut matches = index.entries.into_iter().filter(|entry| {
-        let meta = &entry.metadata;
+    let mut entries = load()?;
+    entries.sort_by(newest);
+    let mut matches = entries.into_iter().filter(|meta| {
         before_ms.is_none_or(|before| meta.source_time_ms < before)
             && cursor.is_none_or(|after| {
                 (meta.source_time_ms, meta.id.as_str()) < (after.source_time_ms, after.id.as_str())
             })
     });
-    let captures: Vec<_> = matches
-        .by_ref()
-        .take(limit)
-        .map(|entry| entry.metadata)
-        .collect();
+    let captures: Vec<_> = matches.by_ref().take(limit).collect();
     let next_cursor = matches.next().and_then(|_| {
         captures.last().map(|meta| Cursor {
             source_time_ms: meta.source_time_ms,
@@ -408,6 +460,10 @@ pub fn get(
                 GetError::Unavailable(format!("saved result unavailable: {e:#}"))
             }
         })?;
+    verify_result(&entry, bytes)
+}
+
+fn verify_result(entry: &Entry, bytes: Vec<u8>) -> std::result::Result<SavedResult, GetError> {
     if bytes.len() as u64 != entry.bytes || digest(&bytes) != entry.sha256 {
         return Err(GetError::Unavailable(
             "saved result checksum mismatch".into(),
@@ -526,29 +582,8 @@ impl Store {
         Ok(store)
     }
 
-    fn retain(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
-        newest(&mut entries);
-        let mut counts = [0usize; 2];
-        let mut bytes = [0u64; 2];
-        let mut full = [false; 2];
-        entries.retain(|entry| {
-            let (bucket, count_limit, byte_limit) = if entry.accepted() {
-                (0, self.policy.accepted_count, self.policy.accepted_bytes)
-            } else {
-                (1, self.policy.other_count, self.policy.other_bytes)
-            };
-            if full[bucket]
-                || counts[bucket] >= count_limit
-                || entry.bytes > byte_limit.saturating_sub(bytes[bucket])
-            {
-                full[bucket] = true;
-                return false;
-            }
-            counts[bucket] += 1;
-            bytes[bucket] += entry.bytes;
-            true
-        });
-        entries
+    fn retain(&self, entries: Vec<Entry>) -> Vec<Entry> {
+        retain_entries(entries, self.policy, |entry| entry)
     }
 
     fn commit_index(&mut self, entries: Vec<Entry>) -> Result<()> {
@@ -701,8 +736,8 @@ impl Store {
     }
 
     fn insert(&mut self, json: String) -> Result<()> {
-        let (metadata, synthetic) = metadata_from_json(&json)?;
-        let sha256 = digest(json.as_bytes());
+        let entry = result_entry(&json)?;
+        let metadata = &entry.metadata;
         if let Some(prior) = self
             .entries
             .iter()
@@ -722,19 +757,12 @@ impl Store {
                     .strip_suffix('\n')
                     .is_some_and(|body| digest(body.as_bytes()) == prior.sha256);
                 ensure!(
-                    prior.sha256 == sha256 || matches_retained_file,
+                    prior.sha256 == entry.sha256 || matches_retained_file,
                     "conflicting result for the same acquisition generation"
                 );
                 return Ok(());
             }
         }
-        let entry = Entry {
-            file: payload_name(&metadata, &sha256),
-            metadata,
-            synthetic,
-            bytes: json.len() as u64,
-            sha256,
-        };
         let mut entries: Vec<_> = self
             .entries
             .iter()

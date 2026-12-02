@@ -367,7 +367,7 @@ fn replay_reuses_running_and_ready_results_and_keeps_one_active_job() {
     assert_eq!(queue.settings(None).unwrap().revision, 9);
 
     settings.spec.quality.require_intensity = false;
-    let (record, _) = Catalog::open_readonly(&queue.options.catalog_dir)
+    let (record, _) = Catalog::open_readonly(&queue.archive.as_ref().unwrap().catalog_dir)
         .unwrap()
         .verified_archive(&id)
         .unwrap()
@@ -393,6 +393,165 @@ fn replay_reuses_running_and_ready_results_and_keeps_one_active_job() {
         queue.request(ReplaySource::Archive(&id), None).unwrap(),
         ReplayStatus::Ready { token, result_json } if token == "a" && &*result_json == "fixture"
     ));
+}
+
+fn retained_fixture() -> (SpillInput, TuneResult, RetainedWorkerJob) {
+    let input = SpillInput {
+        schema_version: 1,
+        acquisition_id: "recorded".into(),
+        source_time_ms: TARGET,
+        captured_at_ms: TARGET + 5,
+        injection_modes: None,
+        synthetic: false,
+        traces: ["HP102", "HP104"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| TraceInput {
+                id: id.into(),
+                plane: "H".into(),
+                digitizer: format!("digitizer{index}"),
+                ring_order: (index + 1) as f64,
+                source_key: format!("{{BPM}}:{id}:POSITION_RAW_R"),
+                source_stream_id: format!("{TARGET}-0"),
+                intensity_stream_id: Some(format!("{TARGET}-0")),
+                beam_threshold: 200.0,
+                samples: (0..512)
+                    .map(|i| (std::f64::consts::TAU * 0.65 * f64::from(i)).sin() as f32)
+                    .collect(),
+                intensity: Some(vec![500.0; 512]),
+            })
+            .collect(),
+        warnings: vec![],
+    };
+    let mut spec = MeasurementSpec::default();
+    spec.selection.window_turns = 128;
+    spec.selection.step_turns = 64;
+    spec.trajectory.window_turns = 128;
+    spec.trajectory.step_turns = 64;
+    spec.tracking.injection_window_turns = 128;
+    spec.search.fit_windows = 3;
+    spec.analysis_end_turn = None;
+    spec.planes.h.n = 2;
+    spec.planes.v.enabled = false;
+    let capture = TuneResult {
+        schema_version: 1,
+        algorithm: ANALYSIS_VERSION.into(),
+        software_version: "fixture".into(),
+        generation: 7,
+        acquisition_id: input.acquisition_id.clone(),
+        source_time_ms: input.source_time_ms,
+        processed_at_ms: TARGET + 50,
+        configuration_revision: 9,
+        result_kind: "live".into(),
+        synthetic: false,
+        processing_ms: 45,
+        superseded_acquisitions: 0,
+        effective_spec: spec.clone(),
+        sources: input.traces.iter().map(SourceProvenance::from).collect(),
+        injection: None,
+        planes: BTreeMap::new(),
+        warnings: Vec::new(),
+    };
+    let job = RetainedWorkerJob {
+        capture_id: capture.acquisition_id.clone(),
+        capture_generation: capture.generation,
+        settings: AcceptedSpec {
+            revision: capture.configuration_revision,
+            spec,
+        },
+        private_spec: false,
+        generation: 1,
+        orbit: None,
+    };
+    (input, capture, job)
+}
+
+#[test]
+fn retained_refit_uses_numeric_intensity_and_the_selected_generation() {
+    let (input, capture, mut job) = retained_fixture();
+    let original = analyze_retained(&input, &capture, &job).unwrap();
+    assert_eq!(original.result_kind, RETAINED_REPLAY_KIND);
+    assert_eq!(original.configuration_revision, 9);
+    assert_eq!(original.generation, 1);
+    assert_eq!(original.planes["H"].windows[0].beam_fraction, Some(1.0));
+    assert!(original.planes["H"].windows[0].q.is_some());
+
+    job.settings.spec.quality.beam_threshold_override = Some(600.0);
+    assert!(analyze_retained(&input, &capture, &job).is_err());
+    job.private_spec = true;
+    let changed = analyze_retained(&input, &capture, &job).unwrap();
+    assert_eq!(changed.planes["H"].windows[0].beam_fraction, Some(0.0));
+    assert!(changed.planes["H"].windows[0].q.is_none());
+    assert_eq!(
+        original.planes["H"].windows[0].candidate_q,
+        changed.planes["H"].windows[0].candidate_q
+    );
+    assert!(
+        capture
+            .effective_spec
+            .quality
+            .beam_threshold_override
+            .is_none()
+    );
+
+    let mut mismatched = input;
+    mismatched.traces[0].intensity_stream_id = Some(format!("{TARGET}-1"));
+    assert!(
+        analyze_retained(&mismatched, &capture, &job)
+            .unwrap_err()
+            .to_string()
+            .contains("retained source HP102 disagrees")
+    );
+}
+
+#[test]
+#[ignore = "requires a fresh, isolated loopback Redis instance"]
+fn retained_worker_loads_the_saved_generation_and_applies_a_private_threshold() -> Result<()> {
+    let redis = RedisState::from_env()?.context("set the URL for an isolated fixture Redis")?;
+    ensure!(
+        redis_saved::list(&redis, None, 1, None)?
+            .captures
+            .is_empty(),
+        "fixture requires an empty saved capture index"
+    );
+    let (input, capture, mut job) = retained_fixture();
+    let writer = redis_saved::Writer::start(redis.clone())?;
+    writer.enqueue_shared(
+        Arc::new(crate::tune::injection_output::MeasuredInput::new(input)),
+        Arc::new(capture),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let original_json = loop {
+        if let Ok(saved) = redis_saved::get(&redis, &job.capture_id, job.capture_generation) {
+            break saved.json;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "saved generation was never committed"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    job.private_spec = true;
+    job.settings.spec.quality.beam_threshold_override = Some(600.0);
+    job.orbit = Some(OrbitRange { start: 2, end: 465 });
+    let work = tempfile::tempdir()?;
+    let job_path = work.path().join("job.json");
+    std::fs::write(&job_path, serde_json::to_vec(&job)?)?;
+    run_worker(&job_path)?;
+    let output: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("result.json"))?)?;
+    assert_eq!(output["result_kind"], RETAINED_REPLAY_KIND);
+    assert_eq!(output["retained"]["generation"], job.capture_generation);
+    assert_eq!(output["retained"]["threshold_override"], 600.0);
+    assert_eq!(output["retained"]["waveforms"]["paired_channels"], 2);
+    assert_eq!(output["planes"]["H"]["windows"][0]["beam_fraction"], 0.0);
+    assert!(output["planes"]["H"]["windows"][0]["q"].is_null());
+    assert_eq!(
+        redis_saved::get(&redis, &job.capture_id, job.capture_generation)?.json,
+        original_json
+    );
+    Ok(())
 }
 
 #[test]

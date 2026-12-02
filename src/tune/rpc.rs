@@ -4,15 +4,17 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, transport::Server};
 
 use super::{
     MeasurementSpec, TuneResult,
-    history::{self, Cursor, GetError},
-    replay::{ReplayOptions, ReplayQueue, ReplaySource, ReplayStatus},
+    history::{self, Cursor, GetError, SavedResult, redis_saved},
+    recent,
+    redis_state::RedisState,
+    replay::{OrbitRange, ReplayOptions, ReplayQueue, ReplaySource, ReplayStatus},
 };
 
 mod protocol {
@@ -52,6 +54,13 @@ struct ListRequest {
 struct GetRequest {
     id: String,
     generation: u64,
+    orbit: Option<OrbitRange>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReplayInput {
+    Redis,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +68,8 @@ struct ReplayRequest {
     kind: CaptureKind,
     id: String,
     generation: Option<u64>,
+    source: Option<ReplayInput>,
+    orbit: Option<OrbitRange>,
     spec: Option<MeasurementSpec>,
 }
 
@@ -70,8 +81,16 @@ struct ReplayGetRequest {
 #[derive(Clone)]
 struct HistoryQuery {
     state_dir: PathBuf,
+    redis: Option<RedisState>,
     replay: Option<Arc<ReplayQueue>>,
     io_slots: Arc<Semaphore>,
+    raw_orbit_slot: Arc<Semaphore>,
+}
+
+#[derive(Serialize)]
+struct SavedProjection {
+    capture: TuneResult,
+    orbit: Option<recent::Page>,
 }
 
 type Reply = std::result::Result<Response<QueryReply>, Status>;
@@ -150,6 +169,84 @@ impl HistoryQuery {
         .await
         .map_err(|_| Status::internal("TUNE query worker failed"))?
     }
+
+    fn saved(&self, id: &str, generation: u64) -> std::result::Result<SavedResult, GetError> {
+        match &self.redis {
+            Some(redis) => redis_saved::get(redis, id, generation),
+            None => history::get(&self.state_dir, id, generation),
+        }
+    }
+
+    fn recent(
+        &self,
+        limit: usize,
+        orbit: recent::OrbitSlice,
+        known: Option<&str>,
+    ) -> Result<recent::Read> {
+        match &self.redis {
+            Some(redis) => recent::read_redis(redis, limit, orbit, known),
+            None => recent::read(&self.state_dir, limit, orbit, known),
+        }
+    }
+
+    fn saved_projection(
+        &self,
+        query: &GetRequest,
+        saved: &SavedResult,
+        orbit: recent::OrbitSlice,
+        mut meta: Value,
+    ) -> Reply {
+        let capture: TuneResult = serde_json::from_str(&saved.json)
+            .map_err(|_| Status::internal("Saved capture could not be decoded"))?;
+        let page = if let Some(redis) = &self.redis {
+            let waveforms = match redis_saved::waveform_status(redis, &query.id, query.generation) {
+                Ok(info) => info,
+                Err(error) => return read_error(error),
+            };
+            let has_waveforms = waveforms.status != "recorded_only";
+            meta["waveforms"] = json!(waveforms);
+            match recent::read_saved_orbit_redis(redis, &query.id, orbit) {
+                Ok(None) if has_waveforms => {
+                    // An older capture can require decoding its saved raw
+                    // data. Bound this work separately from ordinary RPCs.
+                    let Ok(_slot) = self.raw_orbit_slot.try_acquire() else {
+                        return status("busy", "Another saved orbit is being reconstructed");
+                    };
+                    redis_saved::load_waveforms(redis, &query.id, query.generation)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|waveforms| match waveforms {
+                            Some(waveforms) => {
+                                super::replay::project_retained_orbit(&waveforms, &capture, orbit)
+                            }
+                            None => Ok(None),
+                        })
+                }
+                current => current,
+            }
+        } else {
+            meta["waveforms"] = json!({"status": "recorded_only"});
+            recent::read_saved_orbit(&self.state_dir, &query.id, orbit)
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<GetError>()
+                    && matches!(error, GetError::Expired)
+                {
+                    return status("expired", "Capture changed or expired");
+                }
+                eprintln!("TUNE saved orbit read: {error:#}");
+                return status("unavailable", "Saved orbit could not be read");
+            }
+        };
+        let projection = SavedProjection {
+            capture,
+            orbit: page,
+        };
+        let json = serde_json::to_string(&projection)
+            .map_err(|_| Status::internal("Could not encode saved capture projection"))?;
+        reply(meta, json)
+    }
 }
 
 #[tonic::async_trait]
@@ -166,15 +263,10 @@ impl Query for HistoryQuery {
                     "Recent injections requires a limit from 1 through 200 and no date cursor",
                 ));
             }
-            let dir = self.state_dir.clone();
+            let service = self.clone();
             return self
                 .io(move || {
-                    match super::recent::read(
-                        &dir,
-                        limit,
-                        query.orbit,
-                        query.known_revision.as_deref(),
-                    ) {
+                    match service.recent(limit, query.orbit, query.known_revision.as_deref()) {
                         Ok(super::recent::Read::Unchanged(revision)) => reply(
                             json!({"status":"unchanged","revision":revision}),
                             String::new(),
@@ -199,14 +291,16 @@ impl Query for HistoryQuery {
         }
         let state_dir = self.state_dir.clone();
         let replay = self.replay.clone();
+        let redis = self.redis.clone();
         self.io(move || {
             let page = match query.kind {
                 CaptureKind::RecentInjections => unreachable!(),
-                CaptureKind::Saved => history::list(
-                    &state_dir, query.before.as_ref(), limit, query.before_ms,
-                ).map(|page| json!({"status": "ok", "entries": page.captures, "next": page.next_cursor})),
+                CaptureKind::Saved => match &redis {
+                    Some(redis) => redis_saved::list(redis, query.before.as_ref(), limit, query.before_ms),
+                    None => history::list(&state_dir, query.before.as_ref(), limit, query.before_ms),
+                }.map(|page| json!({"status": "ok", "entries": page.captures, "next": page.next_cursor})),
                 CaptureKind::Archive => {
-                    let Some(replay) = replay else {
+                    let Some(replay) = replay.filter(|queue| queue.archive_configured()) else {
                         return status("unavailable", "Spark archive is not configured");
                     };
                     let before = query.before.as_ref().map(|c| (c.source_time_ms, c.id.as_str()));
@@ -228,10 +322,15 @@ impl Query for HistoryQuery {
 
     async fn tune_capture_get(&self, rpc: Request<QueryRequest>) -> Reply {
         let query: GetRequest = request(rpc)?;
-        let state_dir = self.state_dir.clone();
+        let orbit = query
+            .orbit
+            .map(OrbitRange::slice)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let service = self.clone();
         let replay = self.replay.clone();
         self.io(move || {
-            let saved = match history::get(&state_dir, &query.id, query.generation) {
+            let saved = match service.saved(&query.id, query.generation) {
                 Ok(saved) => saved,
                 Err(error) => return read_error(error),
             };
@@ -241,20 +340,44 @@ impl Query for HistoryQuery {
                     .ok()
                     .flatten()
             });
-            reply(
-                json!({"status": "ok", "archive_id": archive_id}),
-                saved.json,
-            )
+            let meta = json!({"status": "ok", "archive_id": archive_id});
+            if let Some(orbit) = orbit {
+                service.saved_projection(&query, &saved, orbit, meta)
+            } else {
+                reply(meta, saved.json)
+            }
         })
         .await
     }
 
     async fn tune_replay_request(&self, rpc: Request<QueryRequest>) -> Reply {
         let query: ReplayRequest = request(rpc)?;
-        let Some(replay) = self.replay.clone() else {
+        let retained = matches!(query.source, Some(ReplayInput::Redis));
+        if retained && !matches!(query.kind, CaptureKind::Saved) {
+            return status("invalid", "Retained waveforms require a saved capture");
+        }
+        if !retained && query.orbit.is_some() {
+            return status(
+                "invalid",
+                "A replay orbit range requires retained waveforms",
+            );
+        }
+        if let Some(range) = query.orbit {
+            range
+                .slice()
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        if retained && self.redis.is_none() {
+            return status("unavailable", "Retained waveforms are not configured");
+        }
+        let Some(replay) = self
+            .replay
+            .clone()
+            .filter(|queue| retained || queue.archive_configured())
+        else {
             return status("unavailable", "Spark archive is not configured");
         };
-        let state_dir = self.state_dir.clone();
+        let service = self.clone();
         self.io(move || {
             let outcome = match query.kind {
                 CaptureKind::RecentInjections => {
@@ -267,13 +390,28 @@ impl Query for HistoryQuery {
                     let Some(generation) = query.generation else {
                         return status("invalid", "Saved capture generation is required");
                     };
-                    let saved = match history::get(&state_dir, &query.id, generation) {
+                    let saved = match service.saved(&query.id, generation) {
                         Ok(saved) => saved,
                         Err(error) => return read_error(error),
                     };
                     let capture: TuneResult = serde_json::from_str(&saved.json)
                         .map_err(|_| Status::internal("Saved capture could not be decoded"))?;
-                    replay.request(ReplaySource::Saved(&capture), query.spec)
+                    if let Some(redis) = service.redis.as_ref().filter(|_| retained) {
+                        let waveforms =
+                            match redis_saved::waveform_status(redis, &query.id, generation) {
+                                Ok(status) => status,
+                                Err(error) => return read_error(error),
+                            };
+                        if waveforms.status == "recorded_only" {
+                            return status(
+                                "unavailable",
+                                "No retained waveforms for this saved capture",
+                            );
+                        }
+                        replay.request_retained(&capture, query.spec, query.orbit)
+                    } else {
+                        replay.request(ReplaySource::Saved(&capture), query.spec)
+                    }
                 }
             };
             match outcome {
@@ -302,19 +440,28 @@ pub fn serve(
     address: SocketAddr,
     state_dir: PathBuf,
     replay_options: Option<ReplayOptions>,
+    replay_work_dir: PathBuf,
 ) -> Result<()> {
     ensure!(
         address.ip().is_loopback(),
         "TUNE history must listen on loopback"
     );
-    let replay = replay_options
-        .map(ReplayQueue::new)
-        .transpose()?
-        .map(Arc::new);
+    let redis = RedisState::from_env()?;
+    let replay = match (replay_options, &redis) {
+        (Some(options), Some(redis)) => {
+            Some(ReplayQueue::new(options)?.with_retained(redis.clone()))
+        }
+        (Some(options), None) => Some(ReplayQueue::new(options)?),
+        (None, Some(redis)) => Some(ReplayQueue::retained_only(replay_work_dir, redis.clone())),
+        (None, None) => None,
+    }
+    .map(Arc::new);
     let service = HistoryQuery {
         state_dir,
+        redis,
         replay,
         io_slots: Arc::new(Semaphore::new(8)),
+        raw_orbit_slot: Arc::new(Semaphore::new(1)),
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -358,8 +505,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let service = HistoryQuery {
             state_dir: dir.path().to_owned(),
+            redis: None,
             replay: None,
             io_slots: Arc::new(Semaphore::new(1)),
+            raw_orbit_slot: Arc::new(Semaphore::new(1)),
         };
         tokio::runtime::Builder::new_current_thread()
             .build()?
@@ -474,10 +623,25 @@ mod tests {
             ensure!(Instant::now() < deadline, "the test capture was not seeded");
             thread::sleep(Duration::from_millis(10));
         }
+        recent::upsert_shot(
+            directory.path(),
+            &recent::BeamShot {
+                id: capture.acquisition_id.clone(),
+                source_time_ms: capture.source_time_ms,
+                sources: capture.sources.clone(),
+                orbit_evidence: "live_paired_intensity".into(),
+                calibration_sha256: Some("a".repeat(64)),
+                bpms: [("H".into(), vec!["HP101".into()]), ("V".into(), vec![])].into(),
+                positions: [("H".into(), vec![vec![2.5; 999]]), ("V".into(), vec![])].into(),
+                injection: None,
+            },
+        )?;
         let query = HistoryQuery {
             state_dir: directory.path().to_owned(),
+            redis: None,
             replay: None,
             io_slots: Arc::new(Semaphore::new(1)),
+            raw_orbit_slot: Arc::new(Semaphore::new(1)),
         };
         tokio::runtime::Builder::new_current_thread()
             .build()?
@@ -498,6 +662,41 @@ mod tests {
                     .await?
                     .into_inner();
                 assert_eq!(original, exact.result_json);
+                let projection = query
+                    .tune_capture_get(rpc(json!({
+                        "version":1, "id":"fixture-acquisition", "generation":37,
+                        "orbit":{"start":970,"end":1000}
+                    })))
+                    .await?
+                    .into_inner();
+                let metadata: Value = serde_json::from_str(&projection.meta_json)?;
+                assert_eq!(metadata["waveforms"]["status"], "recorded_only");
+                let projection: Value = serde_json::from_str(&projection.result_json)?;
+                assert_eq!(projection["capture"], serde_json::to_value(&capture)?);
+                assert_eq!(projection["orbit"]["shots"][0]["H"]["orbit"], json!([2.5]));
+                assert_eq!(
+                    projection["orbit"]["shots"][0]["H"]["orbit_counts"],
+                    json!([31])
+                );
+                let bad_range = query
+                    .tune_capture_get(rpc(json!({
+                        "version":1, "id":"fixture-acquisition", "generation":37,
+                        "orbit":{"start":1000,"end":1001}
+                    })))
+                    .await
+                    .unwrap_err();
+                assert_eq!(bad_range.code(), tonic::Code::InvalidArgument);
+                let refit = query
+                    .tune_replay_request(rpc(json!({
+                        "version":1, "kind":"saved", "source":"redis",
+                        "id":"fixture-acquisition", "generation":37
+                    })))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&refit.meta_json)?["status"],
+                    "unavailable"
+                );
                 let expired = query
                     .tune_capture_get(rpc(
                         json!({"version":1,"id":"fixture-acquisition","generation":36}),

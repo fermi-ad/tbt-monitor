@@ -10,6 +10,7 @@ use serde::Serialize;
 use tbt_monitor::tune::{
     MeasurementSpec,
     recent::{self, OrbitSlice},
+    redis_state::RedisState,
     runtime::{self, ServeOptions},
 };
 
@@ -78,8 +79,18 @@ enum Command {
     },
     /// Restore recent injection history from verified captures and saved trajectory generations.
     RecentSeed(tbt_monitor::tune::replay::seed::SeedOptions),
-    /// Print one Recent injections page from a local history database (read-only).
+    /// Print one Recent injections page from tune state Redis or a local recording.
     RecentQuery(RecentQuery),
+    /// Copy a consistent legacy tune state snapshot into dedicated tune state Redis.
+    RedisImport {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Export the accepted settings and last completed generation for rollback.
+    RedisExport {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Run the position replay job prepared by the query sidecar.
     #[command(hide = true)]
     ReplayWorker {
@@ -90,7 +101,7 @@ enum Command {
 
 #[derive(Args, Serialize)]
 struct RecentQuery {
-    /// Directory containing recent-injections/history.sqlite.
+    /// Local state location when tune state Redis is not configured.
     #[arg(long)]
     #[serde(skip)]
     state_dir: PathBuf,
@@ -111,7 +122,13 @@ impl RecentQuery {
             start: self.start_turn,
             end: self.end_turn,
         };
-        let page = recent::read_saved(&self.state_dir, self.limit, orbit)?;
+        let page = match RedisState::from_env()? {
+            Some(redis) => match recent::read_redis(&redis, self.limit, orbit, None)? {
+                recent::Read::Page(page) => page,
+                recent::Read::Unchanged(_) => unreachable!("a first read always returns a page"),
+            },
+            None => recent::read_saved(&self.state_dir, self.limit, orbit)?,
+        };
         // Keep the production page fields. The echoed query lets a local
         // viewer reject an incompatible or stale slice before displaying it.
         #[derive(Serialize)]
@@ -189,7 +206,7 @@ fn main() -> Result<()> {
                     Some(ReplayOptions {
                         catalog_dir,
                         state_dir: state_dir.clone(),
-                        work_dir: replay_work_dir,
+                        work_dir: replay_work_dir.clone(),
                         ssh_host,
                         identity_file,
                         known_hosts,
@@ -199,10 +216,16 @@ fn main() -> Result<()> {
                     "Spark replay requires the archive catalog, SSH host, identity and known hosts"
                 ),
             };
-            rpc::serve(listen, state_dir, replay)
+            rpc::serve(listen, state_dir, replay, replay_work_dir)
         }
         Command::RecentSeed(options) => tbt_monitor::tune::replay::seed::run(options),
         Command::RecentQuery(options) => options.run(),
+        Command::RedisImport { state_dir } => {
+            let report = runtime::redis_import(&state_dir)?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        Command::RedisExport { state_dir } => runtime::redis_export(&state_dir),
         Command::ReplayWorker { job } => tbt_monitor::tune::replay::run_worker(&job),
     }
 }

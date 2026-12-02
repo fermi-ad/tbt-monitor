@@ -11,7 +11,12 @@ use super::{
 
 mod store;
 pub use store::{
-    contains_shot, read, read_saved, update_trajectory, upsert_shot, upsert_shot_with_early,
+    contains_shot, read, read_redis, read_saved, read_saved_orbit, update_trajectory, upsert_shot,
+    upsert_shot_with_early,
+};
+pub(crate) use store::{
+    import_redis, project_retained_orbit, read_saved_orbit_redis, update_trajectory_redis,
+    upsert_shot_redis,
 };
 
 pub const CAPACITY: usize = 200;

@@ -800,3 +800,172 @@ fn slow_readonly_snapshot_cannot_drop_queued_writes() -> Result<()> {
     );
     Ok(())
 }
+
+struct TestRedis {
+    state: super::super::redis_state::RedisState,
+    child: std::process::Child,
+    _state_dir: tempfile::TempDir,
+}
+
+impl TestRedis {
+    fn start() -> Result<Self> {
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let temp = tempfile::tempdir()?;
+        let state =
+            super::super::redis_state::RedisState::open(&format!("redis://127.0.0.1:{port}"))?;
+        let child = Command::new("redis-server")
+            .args(["--bind", "127.0.0.1", "--protected-mode", "yes", "--port"])
+            .arg(port.to_string())
+            .args(["--appendonly", "no", "--save", "", "--dir"])
+            .arg(temp.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut test = Self {
+            state,
+            child,
+            _state_dir: temp,
+        };
+        let start = Instant::now();
+        loop {
+            ensure!(test.child.try_wait()?.is_none(), "isolated Redis exited");
+            if test.state.connect().is_ok() {
+                return Ok(test);
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "isolated Redis not ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for TestRedis {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn redis_page(state: &super::super::redis_state::RedisState, slice: OrbitSlice) -> Result<Page> {
+    let Read::Page(page) = read_redis(state, CAPACITY, slice, None)? else {
+        unreachable!()
+    };
+    Ok(page)
+}
+
+fn same_projection(before: Page, mut after: Page) -> Result<()> {
+    after.revision = before.revision.clone();
+    assert_eq!(serde_json::to_value(before)?, serde_json::to_value(after)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "starts an isolated loopback redis-server"]
+fn redis_import_preserves_orbits_profiles_and_exact_aliases() -> Result<()> {
+    let redis = TestRedis::start()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let mut old = shot(100);
+    old.orbit_evidence = "archive_gate".into();
+    old.injection = Some(fixed(&old, LEGACY_ALGORITHM, 0.65, Some(0.67)));
+    upsert_shot_with_early(dir, &old, &early_tunes(0.66))?;
+
+    let mut live = shot(200);
+    let mut archive = shot(200);
+    archive.id = "spill-200".into();
+    archive.orbit_evidence = ARCHIVE_PAIRED_INTENSITY.into();
+    archive.injection = Some(fixed(&archive, ALGORITHM, 0.65, Some(0.67)));
+    upsert_shot_with_early(dir, &archive, &early_tunes(0.67))?;
+    live.injection = Some(fixed(&live, ALGORITHM, 0.67, Some(0.68)));
+    let values = &mut live.positions.get_mut("H").unwrap()[0];
+    values.resize(MAX_ORBIT_SAMPLES, f32::NAN);
+    values[999 - FIRST] = 19.;
+    values[1000 - FIRST] = 22.;
+    upsert_shot_with_early(dir, &live, &early_tunes(0.68))?;
+    update_trajectory(dir, &long(&live, 7, 0.678))?;
+    update_trajectory(dir, &long(&shot(300), 3, 0.695))?;
+
+    assert_eq!(import_redis(&redis.state, dir)?, 3);
+    for orbit in [
+        OrbitSlice::Early,
+        OrbitSlice::Late,
+        OrbitSlice::Turn(2),
+        OrbitSlice::Range {
+            start: 2,
+            end: 1000,
+        },
+        OrbitSlice::Range {
+            start: 999,
+            end: 1000,
+        },
+    ] {
+        same_projection(
+            page(dir, CAPACITY, orbit)?,
+            redis_page(&redis.state, orbit)?,
+        )?;
+    }
+    let slice = OrbitSlice::Range {
+        start: 2,
+        end: 1000,
+    };
+    same_projection(
+        read_saved_orbit(dir, &live.id, slice)?.unwrap(),
+        read_saved_orbit_redis(&redis.state, &live.id, slice)?.unwrap(),
+    )?;
+    assert!(read_saved_orbit_redis(&redis.state, "live-300", slice)?.is_none());
+    let previous = redis_page(&redis.state, slice)?.revision;
+    assert_eq!(import_redis(&redis.state, dir)?, 3);
+    assert!(matches!(
+        read_redis(&redis.state, CAPACITY, slice, Some(&previous))?,
+        Read::Unchanged(_)
+    ));
+    let mut bad_alias = live;
+    bad_alias.sources[0].source_stream_id = "200-1".into();
+    assert!(upsert_shot_redis(&redis.state, &bad_alias, &early_tunes(0.68)).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "starts an isolated loopback redis-server"]
+fn redis_concurrent_trajectory_and_beam_updates_keep_newest_200() -> Result<()> {
+    let redis = TestRedis::start()?;
+    let state = &redis.state;
+    std::thread::scope(|scope| -> Result<()> {
+        let beam = scope.spawn(|| -> Result<()> {
+            let early = early_tunes(0.63);
+            for n in 1..=202 {
+                upsert_shot_redis(state, &shot(n), &early)?;
+            }
+            Ok(())
+        });
+        let results = scope.spawn(|| -> Result<()> {
+            for n in (1..=202).rev() {
+                update_trajectory_redis(state, &long(&shot(n), 3, 0.67))?;
+            }
+            Ok(())
+        });
+        beam.join().unwrap()?;
+        results.join().unwrap()?;
+        Ok(())
+    })?;
+    update_trajectory_redis(state, &long(&shot(202), 2, 0.64))?;
+    let page = redis_page(state, OrbitSlice::Early)?;
+    assert_eq!(page.shots.len(), CAPACITY);
+    assert_eq!(page.shots[0].source_time_ms, 3);
+    let last = page.shots.last().unwrap();
+    assert_eq!(last.source_time_ms, 202);
+    assert_eq!(
+        last.planes["H"].trajectory,
+        [(2048.5, Some(0.67)), (2304.5, None)]
+    );
+    assert!(read_saved_orbit_redis(state, "live-1", OrbitSlice::Early)?.is_none());
+    Ok(())
+}

@@ -226,6 +226,16 @@ struct SettingsState {
 }
 
 impl SettingsState {
+    fn defaults() -> Self {
+        Self {
+            accepted: AcceptedSpec {
+                revision: 0,
+                spec: MeasurementSpec::default(),
+            },
+            requests: VecDeque::new(),
+        }
+    }
+
     fn load_or_create(state_dir: &Path) -> Result<Self> {
         let path = state_dir.join("accepted-spec.json");
         if path.exists() {
@@ -233,17 +243,41 @@ impl SettingsState {
             state.accepted.spec.validate()?;
             Ok(state)
         } else {
-            let state = Self {
-                accepted: AcceptedSpec {
-                    revision: 0,
-                    spec: MeasurementSpec::default(),
-                },
-                requests: VecDeque::new(),
-            };
+            let state = Self::defaults();
             state.accepted.spec.validate()?;
             atomic_json(&path, &state)?;
             Ok(state)
         }
+    }
+
+    fn load_runtime(
+        state_dir: &Path,
+        redis: Option<&super::redis_state::RedisState>,
+    ) -> Result<Self> {
+        let Some(redis) = redis else {
+            return Self::load_or_create(state_dir);
+        };
+        let stored = redis
+            .get_json::<Self>("settings")
+            .and_then(|state| state.context("tune state Redis has no imported spec"));
+        let state = match stored {
+            Ok(state) => {
+                state.accepted.spec.validate()?;
+                if let Err(error) = atomic_json(&state_dir.join("accepted-spec.json"), &state) {
+                    eprintln!("could not write tune settings recovery checkpoint: {error:#}");
+                }
+                state
+            }
+            Err(error) => {
+                eprintln!(
+                    "using last tune settings checkpoint while Redis is unavailable: {error:#}"
+                );
+                let state: Self = read_json(&state_dir.join("accepted-spec.json"))?;
+                state.accepted.spec.validate()?;
+                state
+            }
+        };
+        Ok(state)
     }
 
     /// A successful receipt is created only after durable validated persistence.
@@ -251,16 +285,16 @@ impl SettingsState {
     fn apply(&mut self, bytes: &[u8], state_dir: &Path) -> SpecReceipt {
         self.apply_with_capacity(
             bytes,
-            state_dir,
             &[("H".into(), MAX_SAMPLES, 60), ("V".into(), MAX_SAMPLES, 60)],
+            |_, next| atomic_json(&state_dir.join("accepted-spec.json"), next),
         )
     }
 
     fn apply_with_capacity(
         &mut self,
         bytes: &[u8],
-        state_dir: &Path,
         capacity: &[(String, usize, usize)],
+        persist: impl FnOnce(&Self, &Self) -> Result<()>,
     ) -> SpecReceipt {
         let request: SpecRequest = match serde_json::from_slice(bytes) {
             Ok(v) => v,
@@ -358,7 +392,7 @@ impl SettingsState {
         while next.requests.len() > 128 {
             next.requests.pop_front();
         }
-        match atomic_json(&state_dir.join("accepted-spec.json"), &next) {
+        match persist(self, &next) {
             Ok(()) => {
                 *self = next;
                 receipt
@@ -371,6 +405,27 @@ impl SettingsState {
             },
         }
     }
+}
+
+fn persist_settings(
+    directory: &Path,
+    redis: Option<&super::redis_state::RedisState>,
+    previous: &SettingsState,
+    next: &SettingsState,
+) -> Result<()> {
+    let Some(redis) = redis else {
+        return atomic_json(&directory.join("accepted-spec.json"), next);
+    };
+    let expected = serde_json::to_vec(previous)?;
+    let value = serde_json::to_vec(next)?;
+    ensure!(
+        redis.replace("settings", Some(&expected), &value, true)?,
+        "stored settings changed, refresh the accepted revision"
+    );
+    if let Err(error) = atomic_json(&directory.join("accepted-spec.json"), next) {
+        eprintln!("could not update tune settings recovery checkpoint: {error:#}");
+    }
+    Ok(())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -1184,7 +1239,114 @@ fn allocate_generation(path: &Path, generation: &mut u64) -> Result<u64> {
     Ok(next)
 }
 
+#[derive(Serialize)]
+pub struct RedisImport {
+    pub settings_revision: u64,
+    pub generation: u64,
+    pub recent: usize,
+    pub saved: usize,
+}
+
+/// Import a consistent, quiescent snapshot without modifying the source.
+pub fn redis_import(directory: &Path) -> Result<RedisImport> {
+    use super::redis_state::{RedisState, STATE_REDIS_ENV};
+
+    ensure!(
+        directory.is_dir(),
+        "legacy tune state directory does not exist"
+    );
+    let redis = RedisState::from_env()?.with_context(|| format!("configure {STATE_REDIS_ENV}"))?;
+    let settings_path = directory.join("accepted-spec.json");
+    let source: SettingsState = if settings_path.exists() {
+        read_json(&settings_path)?
+    } else {
+        SettingsState::defaults()
+    };
+    source.accepted.spec.validate()?;
+    let prior = redis.get_json::<SettingsState>("settings")?;
+    let prior_bytes = prior.as_ref().map(serde_json::to_vec).transpose()?;
+    let source_bytes = serde_json::to_vec(&source)?;
+    let settings_revision = match prior {
+        Some(ref current) if current.accepted.revision > source.accepted.revision => {
+            current.accepted.revision
+        }
+        Some(ref current) if current.accepted.revision == source.accepted.revision => {
+            ensure!(
+                prior_bytes.as_deref() == Some(&source_bytes),
+                "conflicting settings at the same revision"
+            );
+            current.accepted.revision
+        }
+        _ => {
+            ensure!(
+                redis.replace("settings", prior_bytes.as_deref(), &source_bytes, true)?,
+                "settings changed during import"
+            );
+            source.accepted.revision
+        }
+    };
+    let generation_path = directory.join("generation.json");
+    let legacy_generation = if generation_path.exists() {
+        read_json(&generation_path)?
+    } else {
+        0
+    };
+    let prior_generation = redis.get_json::<u64>("generation")?;
+    let generation = legacy_generation.max(prior_generation.unwrap_or(0));
+    if Some(generation) != prior_generation {
+        let previous = prior_generation.map(|number| number.to_string());
+        ensure!(
+            redis.replace(
+                "generation",
+                previous.as_deref().map(str::as_bytes),
+                generation.to_string().as_bytes(),
+                false
+            )?,
+            "generation changed during import"
+        );
+    }
+    let recent = super::recent::import_redis(&redis, directory)?;
+    let saved = super::history::redis_saved::import_legacy(&redis, directory)?;
+    Ok(RedisImport {
+        settings_revision,
+        generation,
+        recent,
+        saved,
+    })
+}
+
+/// Export the accepted spec and generation for a controlled rollback.
+pub fn redis_export(directory: &Path) -> Result<()> {
+    use super::redis_state::{RedisState, STATE_REDIS_ENV};
+
+    let redis = RedisState::from_env()?.with_context(|| format!("configure {STATE_REDIS_ENV}"))?;
+    let settings: SettingsState = redis
+        .get_json("settings")?
+        .context("Redis settings unavailable")?;
+    settings.accepted.spec.validate()?;
+    let latest = super::history::redis_saved::latest(&redis)?;
+    fs::create_dir_all(directory)?;
+    let generation_path = directory.join("generation.json");
+    let old_generation: u64 = if generation_path.exists() {
+        read_json(&generation_path)?
+    } else {
+        0
+    };
+    let generation = old_generation.max(redis.get_json("generation")?.unwrap_or(0));
+    if let Some((input, result)) = latest {
+        validate_input(&input)?;
+        atomic_json(&directory.join("latest-input.json"), &input)?;
+        atomic_json(&directory.join("latest-result.json"), &result)?;
+        atomic_json(&generation_path, &generation.max(result.generation))?;
+    } else {
+        atomic_json(&generation_path, &generation)?;
+    }
+    atomic_json(&directory.join("accepted-spec.json"), &settings)
+}
+
 pub fn serve(options: ServeOptions) -> Result<()> {
+    use super::{history::redis_saved, redis_state::RedisState};
+
     let config = SourceConfig::load(&options.sources)?;
     let inventory = ["H", "V"].map(|plane| {
         (
@@ -1205,34 +1367,74 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         _ => bail!("derived Redis must be the dedicated loopback endpoint on port 6391"),
     }
     fs::create_dir_all(&options.state_dir)?;
-    let mut settings = SettingsState::load_or_create(&options.state_dir)?;
+    let durable = RedisState::from_env()?;
+    let mut settings = SettingsState::load_runtime(&options.state_dir, durable.as_ref())?;
     let latest_input_path = options.state_dir.join("latest-input.json");
-    let mut latest_input: Option<Arc<MeasuredInput>> = if latest_input_path.exists() {
-        let input: SpillInput = read_json(&latest_input_path)?;
-        validate_input(&input)?;
-        Some(Arc::new(MeasuredInput::new(input)))
-    } else {
-        None
-    };
     let result_path = options.state_dir.join("latest-result.json");
-    let mut latest_result: Option<Arc<TuneResult>> = if result_path.exists() {
-        Some(Arc::new(read_json(&result_path)?))
+    let persisted = durable
+        .as_ref()
+        .and_then(|redis| match redis_saved::latest(redis) {
+            Ok(latest) => latest,
+            Err(error) => {
+                eprintln!("retained current tune input unavailable: {error:#}");
+                None
+            }
+        });
+    let from_legacy = persisted.is_none();
+    let (mut latest_input, mut latest_result) = match persisted {
+        Some((input, result)) => (Some(input), Some(Arc::new(result))),
+        None => {
+            let input = latest_input_path
+                .exists()
+                .then(|| read_json(&latest_input_path))
+                .transpose()?;
+            let result = result_path
+                .exists()
+                .then(|| read_json(&result_path))
+                .transpose()?
+                .map(Arc::new);
+            (input, result)
+        }
+    };
+    let mut latest_input = latest_input
+        .take()
+        .map(|input| {
+            validate_input(&input)?;
+            Ok::<_, anyhow::Error>(Arc::new(MeasuredInput::new(input)))
+        })
+        .transpose()?;
+    let legacy_input = if from_legacy {
+        latest_input.clone()
     } else {
         None
     };
     // The writer snapshots the original retained JSON before the next live
     // completion can replace it. History failures never stop live processing.
-    let history = match super::history::Writer::start(&options.state_dir) {
-        Ok(writer) => Some(writer),
-        Err(error) => {
-            eprintln!("TUNE history unavailable: {error:#}");
-            None
-        }
+    let (history, saved) = match &durable {
+        Some(redis) => (
+            None,
+            redis_saved::Writer::start_with_sources(redis.clone(), &config.sources)
+                .map_err(|error| eprintln!("Redis TUNE history unavailable: {error:#}"))
+                .ok(),
+        ),
+        None => (
+            super::history::Writer::start(&options.state_dir)
+                .map_err(|error| eprintln!("TUNE history unavailable: {error:#}"))
+                .ok(),
+            None,
+        ),
     };
     let mut generation = latest_result.as_ref().map_or(0, |r| r.generation);
     let generation_path = options.state_dir.join("generation.json");
     if generation_path.exists() {
         generation = generation.max(read_json(&generation_path)?);
+    }
+    if let Some(redis) = &durable {
+        match redis.get_json::<u64>("generation") {
+            Ok(Some(watermark)) => generation = generation.max(watermark),
+            Ok(None) => {}
+            Err(error) => eprintln!("Redis tune generation watermark unavailable: {error:#}"),
+        }
     }
     if latest_result
         .as_ref()
@@ -1270,11 +1472,14 @@ pub fn serve(options: ServeOptions) -> Result<()> {
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Job>(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<Completed>(1);
     let persisted_input_path = latest_input_path.clone();
+    let checkpoint_legacy_input = durable.is_none();
     thread::spawn(move || {
         while let Ok(job) = jobs_rx.recv() {
             let mut completed = compute(job);
             // Large raw-array serialization runs off the controls/heartbeat loop.
-            if let Err(error) = completed.input.persist(&persisted_input_path) {
+            if checkpoint_legacy_input
+                && let Err(error) = completed.input.persist(&persisted_input_path)
+            {
                 completed.persistence_error =
                     Some(format!("raw input persistence failed: {error:#}"));
             }
@@ -1344,13 +1549,27 @@ pub fn serve(options: ServeOptions) -> Result<()> {
                 }
                 let persisted = match complete.persistence_error {
                     Some(message) => Err(anyhow!(message)),
-                    None => atomic_json(&result_path, &complete.result),
+                    None if durable.is_none() => atomic_json(&result_path, &complete.result),
+                    None => Ok(()),
                 };
                 match persisted {
                     Ok(()) => {
                         let result = Arc::new(complete.result);
                         if let Some(history) = &history {
                             if let Err(error) = history.enqueue_shared(Arc::clone(&result)) {
+                                eprintln!("{error:#}");
+                            }
+                        }
+                        if let Some(saved) = &saved {
+                            let queued = if legacy_input
+                                .as_ref()
+                                .is_some_and(|legacy| Arc::ptr_eq(legacy, &complete.input))
+                            {
+                                saved.enqueue_recorded(Arc::clone(&result))
+                            } else {
+                                saved.enqueue_shared(complete.input, Arc::clone(&result))
+                            };
+                            if let Err(error) = queued {
                                 eprintln!("{error:#}");
                             }
                         }
@@ -1406,7 +1625,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
                 .arg(format!("({request_cursor}"))
                 .arg("+")
                 .arg("COUNT")
-                .arg(8)
+                .arg(if durable.is_some() { 1 } else { 8 })
                 .query(output.connection());
             match read {
                 Ok(entries) => {
@@ -1435,7 +1654,14 @@ pub fn serve(options: ServeOptions) -> Result<()> {
                                         )
                                     })
                                     .collect::<Vec<_>>();
-                                settings.apply_with_capacity(bytes, &options.state_dir, &capacity)
+                                settings.apply_with_capacity(bytes, &capacity, |previous, next| {
+                                    persist_settings(
+                                        &options.state_dir,
+                                        durable.as_ref(),
+                                        previous,
+                                        next,
+                                    )
+                                })
                             }
                             Ok(_) => SpecReceipt {
                                 request_id: String::new(),

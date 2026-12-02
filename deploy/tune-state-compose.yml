@@ -1,0 +1,68 @@
+name: deliveryring-tune-state
+
+services:
+  state-redis:
+    image: adregistry.fnal.gov/instrumentation/redis@sha256:365ee40e627b9faf0775c31c7d6eb9e88a2de201e981b28bd5206029375977b6
+    platform: linux/amd64
+    network_mode: host
+    user: "${TUNE_STATE_REDIS_UID:?set the numerical owner of the Redis data directory}:${TUNE_STATE_REDIS_GID:?set the numerical group of the Redis data directory}"
+    command:
+      - redis-server
+      - /etc/redis/tune-state.conf
+      - --port
+      - ${TUNE_STATE_REDIS_PORT:-6392}
+      - --maxmemory
+      - ${TUNE_STATE_REDIS_MAXMEMORY:-6gb}
+    environment:
+      TUNE_STATE_REDIS_PORT: ${TUNE_STATE_REDIS_PORT:-6392}
+    volumes:
+      - type: bind
+        source: ${TUNE_STATE_REDIS_DATA_DIR:?set the service-owned data directory on drbpm1 /home}
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./tune-state-redis.conf
+        target: /etc/redis/tune-state.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_STATE_REDIS_CREDENTIALS:?set the private credential directory}/users.acl
+        target: /run/secrets/tune-state.acl
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_STATE_REDIS_CREDENTIALS:?set the private credential directory}/health.password
+        target: /run/secrets/tune-state.health
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          set -eu
+          REDISCLI_AUTH=$$(cat /run/secrets/tune-state.health)
+          export REDISCLI_AUTH
+          test "$$(redis-cli --user tune-health -h 127.0.0.1 -p "$$TUNE_STATE_REDIS_PORT" --raw PING)" = PONG
+          status=$$(redis-cli --user tune-health -h 127.0.0.1 -p "$$TUNE_STATE_REDIS_PORT" --raw INFO persistence | tr -d '\r')
+          printf '%s\n' "$$status" | grep -qx 'aof_enabled:1'
+          printf '%s\n' "$$status" | grep -qx 'aof_last_write_status:ok'
+          printf '%s\n' "$$status" | grep -qx 'aof_last_bgrewrite_status:ok'
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 2m
+    cpus: 2
+    mem_limit: ${TUNE_STATE_REDIS_MEM_LIMIT:-14g}
+    pids_limit: 64
+    restart: unless-stopped
+    stop_grace_period: 1m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
