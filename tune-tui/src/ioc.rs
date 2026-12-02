@@ -56,7 +56,7 @@ impl Waveforms {
         }
     }
 
-    fn from_metadata(meta: &Value) -> Self {
+    pub fn from_metadata(meta: &Value) -> Self {
         let value = &meta["waveforms"];
         let status = value
             .as_str()

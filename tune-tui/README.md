@@ -30,8 +30,11 @@ missing coverage from quality rejections. Orbit uses the named beam order
 and reports the number of valid turns when the IOC provides counts. HP201
 and VP204 remain at their physical slots when either reading is missing.
 
-Older saved shots without verified retained waveforms show **Recorded
-only**. Press **f** to request a private refit of the selected generation.
+The current Delivery Ring IOC serves recorded tune results in **Saved
+shots** and range-specific orbit in the rolling **Live** view. A saved shot
+shows **Recorded only** when the IOC has no retained waveforms for that
+generation. Saved-shot orbit and private refits become available as the IOC
+serves those data. Press **f** to refit a saved result with retained waveforms.
 Launch with `--refit-threshold COUNTS` to use a different beam threshold for
 that refit. Press **f** again after it completes to compare against the
 recorded result. A refit never changes shared settings.
