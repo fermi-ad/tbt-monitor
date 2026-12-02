@@ -20,6 +20,9 @@ import tempfile
 import numpy as np
 
 
+FROZEN_ALGORITHM = "injection-tune-delta-v1"
+
+
 def digest(path):
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
@@ -55,6 +58,7 @@ def qualify(corpus, inventory, calibration, scratch, output):
         and len(expected) == 128
         and set(expected) == native.keys() == manifests.keys()
     )
+    assert all(shot["algorithm"] == FROZEN_ALGORITHM for shot in native.values())
     sources = json.loads(inventory.read_text())["sources"]
     layout = {plane: [s["id"] for s in sources if s["plane"] == plane] for plane in ("H", "V")}
     config = json.loads(calibration.read_text())
@@ -195,6 +199,8 @@ def qualify(corpus, inventory, calibration, scratch, output):
             assert (
                 shot["id"] == native[ms]["acquisition_id"]
                 and shot["orbit_evidence"] == "archive_gate"
+                and shot["fixed_tune_algorithm"] == FROZEN_ALGORITHM
+                and shot["fixed_tune_evidence"] == "archive_gate"
             )
             assert shot["calibration_sha256"] == digest(calibration)
             for plane in layout:
@@ -224,6 +230,7 @@ def qualify(corpus, inventory, calibration, scratch, output):
         assert counts == {"H": 61, "V": 65}
     report = {
         "beam_injections": len(expected),
+        "fixed_tune_algorithm": FROZEN_ALGORITHM,
         "accepted_delta_q": counts,
         "missing_bpm": "VP204",
         "orbit_slices": ["early", "late", 2, 465],

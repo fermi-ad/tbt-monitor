@@ -1366,8 +1366,8 @@ pub(crate) fn verify_archive_prefixes(
     prefix_samples: usize,
 ) -> Result<(Value, BTreeMap<String, Vec<u8>>)> {
     ensure!(
-        prefix_samples <= 465,
-        "archive position prefix exceeds 465 turns"
+        prefix_samples <= 1000,
+        "archive position prefix exceeds 1000 turns"
     );
     let prefix_bytes = 4 * prefix_samples;
     let mut prefixes = BTreeMap::new();

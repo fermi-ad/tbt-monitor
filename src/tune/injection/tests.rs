@@ -126,6 +126,139 @@ fn signed_windows_are_prefix_invariant() {
 }
 
 #[test]
+fn version_two_lattice_cutoff_applies_to_both_fit_products() {
+    let (input, optics) = captured();
+    for (expected_overlap, accepted) in [(0.70_f64, true), (0.55_f64, false)] {
+        let mut perturbed = optics.clone();
+        let phase_error = expected_overlap.acos();
+        for trace in &input.traces {
+            let sign = if (trace.ring_order as usize).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            *perturbed.get_mut(&trace.id).unwrap() *=
+                Complex64::from_polar(1.0, sign * phase_error);
+        }
+        let fixed = live(&input, Ok(&perturbed));
+        let trajectory = early_trajectory_with(
+            &input,
+            Evidence::Live(fixed.mode_evidence.as_ref()),
+            Ok(&perturbed),
+        );
+        assert_eq!(fixed.algorithm, ALGORITHM);
+        for plane in ["H", "V"] {
+            let result = &fixed.planes[plane];
+            assert_eq!(result.delta_q.is_some(), accepted);
+            for window in [&result.early, &result.late] {
+                let fitted_overlap = window.spatial_overlap.unwrap();
+                assert!((fitted_overlap - expected_overlap).abs() < 0.01);
+                assert_eq!(window.q.is_some(), accepted);
+                assert_eq!(
+                    window.reasons.iter().any(|r| r == "low_spatial_overlap"),
+                    !accepted
+                );
+                let point = trajectory[plane]
+                    .iter()
+                    .find(|p| p.turn_start_1 == window.turn_start_1)
+                    .unwrap();
+                assert_eq!(point.q, window.q);
+                assert_eq!(point.reasons, window.reasons);
+            }
+        }
+    }
+}
+
+#[test]
+fn sliding_windows_match_fixed_measurements_and_rejections() {
+    let (mut input, optics) = captured();
+    for trace in &mut input.traces {
+        trace.samples[0] = f32::NAN;
+        if trace.plane == "V" {
+            trace.intensity.as_mut().unwrap()[337..344].fill(0.);
+        }
+    }
+    let fixed = live(&input, Ok(&optics));
+    let series = early_trajectory_with(
+        &input,
+        Evidence::Live(fixed.mode_evidence.as_ref()),
+        Ok(&optics),
+    );
+    assert!(fixed.planes["H"].delta_q.is_some());
+    assert!(fixed.planes["V"].early.q.is_some());
+    assert!(fixed.planes["V"].late.q.is_none());
+    for plane in ["H", "V"] {
+        let points = &series[plane];
+        assert_eq!(points.len(), 37);
+        for window in [&fixed.planes[plane].early, &fixed.planes[plane].late] {
+            let point = points
+                .iter()
+                .find(|point| point.turn_start_1 == window.turn_start_1)
+                .expect("both original windows are on the sliding grid");
+            assert_eq!(point.turn_stop_1, window.turn_stop_1);
+            assert_eq!(point.q, window.q);
+            assert_eq!(point.reasons, window.reasons);
+        }
+        let last = points.last().unwrap();
+        assert_eq!([last.turn_start_1, last.turn_stop_1], [866, 993]);
+        assert!(last.q.is_none(), "the record ends at turn 600");
+    }
+}
+
+#[test]
+fn sliding_fit_tracks_a_steady_tune_through_the_1000_turn_prefix() {
+    let (mut input, optics) = captured();
+    for trace in &mut input.traces {
+        let q = if trace.plane == "H" { 0.6512 } else { 0.7335 };
+        trace.samples = (0..EARLY_TUNE_MAX_TURN)
+            .map(|i| {
+                let phase = std::f64::consts::TAU * q * i as f64;
+                (100. + (Complex64::from_polar(1., phase) * optics[&trace.id]).re) as f32
+            })
+            .collect();
+        trace.intensity = Some(vec![201.; EARLY_TUNE_MAX_TURN]);
+    }
+    let modes = checked_modes(
+        &input,
+        input.injection_modes.as_ref().unwrap(),
+        &ArchivePolicy::default(),
+    );
+    assert!(modes.global.qualified);
+    let series = early_trajectory_with(&input, Evidence::Live(Some(&modes)), Ok(&optics));
+    for (plane, expected) in [("H", 0.6512), ("V", 0.7335)] {
+        let points = &series[plane];
+        assert_eq!(points.first().unwrap().turn_start_1, 2);
+        assert_eq!(points.last().unwrap().turn_stop_1, 993);
+        for p in points {
+            assert!(p.reasons.is_empty(), "{p:?}");
+            assert!((p.q.unwrap() - expected).abs() < 0.0001, "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn sliding_archive_fit_skips_windows_outside_recorded_beam_evidence() {
+    let (input, optics) = captured();
+    let mut proof = archive_proof();
+    proof.window_end = Some(464);
+    let series = early_trajectory_with(&input, Evidence::Archive(&proof), Ok(&optics));
+    for points in series.values() {
+        assert!(points[0].q.is_some());
+        let rejected = &points[14];
+        assert_eq!([rejected.turn_start_1, rejected.turn_stop_1], [338, 465]);
+        assert_eq!(rejected.q, None);
+        assert_eq!(rejected.reasons, [ARCHIVE_COVERAGE_GAP]);
+    }
+    let failed_optics = early_trajectory_with(
+        &input,
+        Evidence::Archive(&proof),
+        Err("optics_checksum_mismatch"),
+    );
+    assert_eq!(failed_optics["H"][0].reasons, ["optics_checksum_mismatch"]);
+    assert_eq!(failed_optics["H"][14].reasons, [ARCHIVE_COVERAGE_GAP]);
+}
+
+#[test]
 fn live_beam_and_mode_are_qualified_per_member_and_window() {
     let (mut spill, optics) = captured();
     spill.traces[0].intensity = None;

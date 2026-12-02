@@ -20,7 +20,7 @@ use crate::archive::gate::{BeamEvidence, qualify_periodic_history, qualify_state
 use crate::archive::runtime::{ArchivePolicy, waveform_mode_interval};
 use crate::archive::storage::verify_archive_prefixes;
 use crate::tune::history::{self, GetError};
-use crate::tune::recent::{self, BeamShot};
+use crate::tune::recent::{self, BeamShot, MAX_ORBIT_TURN};
 use crate::tune::recent_feed::{OrbitCalibration, bpm_layout};
 use crate::tune::runtime::{Source, SourceConfig, atomic_json};
 use crate::tune::{
@@ -211,8 +211,8 @@ fn build_shot(
     item: &Item,
     sources: &[Source],
     calibration: &OrbitCalibration,
-) -> Result<BeamShot> {
-    let (mut proof, mut prefixes) = verify_archive_prefixes(path, injection::REQUIRED_TURNS)?;
+) -> Result<(BeamShot, injection::EarlyTuneTrajectory)> {
+    let (mut proof, mut prefixes) = verify_archive_prefixes(path, MAX_ORBIT_TURN)?;
     ensure!(
         proof["bytes"] == item.receipt.bytes
             && proof["sha256"] == item.receipt.sha256
@@ -270,15 +270,22 @@ fn build_shot(
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        let mut mm = vec![f32::NAN; injection::REQUIRED_TURNS - 1];
-        for (turn, raw) in raw.iter().copied().enumerate().skip(1) {
-            if (lo..hi).contains(&turn)
-                && raw.is_finite()
-                && let Some(value) = calibration.position_mm(&row.source_id, &row.digitizer, raw)
-            {
-                mm[turn - 1] = value;
-            }
-        }
+        let mm = raw
+            .iter()
+            .copied()
+            .take(hi)
+            .enumerate()
+            .skip(1)
+            .map(|(turn, sample)| {
+                if turn >= lo {
+                    calibration
+                        .position_mm(&row.source_id, &row.digitizer, sample)
+                        .unwrap_or(f32::NAN)
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect();
         position_by_id.insert(row.source_id.clone(), mm);
         let trace = TraceInput {
             id: row.source_id,
@@ -309,7 +316,8 @@ fn build_shot(
         })
         .collect();
     let injection = Some(injection::measure_archive(&input, &beam));
-    Ok(BeamShot {
+    let trajectory = injection::early_trajectory_archive(&input, &beam);
+    let shot = BeamShot {
         id: input.acquisition_id,
         source_time_ms: input.source_time_ms,
         sources: provenance,
@@ -318,7 +326,8 @@ fn build_shot(
         bpms,
         positions,
         injection,
-    })
+    };
+    Ok((shot, trajectory))
 }
 
 fn restore_trajectories(state: &Path, saved: &Path, seen: &mut HashMap<String, u64>) -> Result<()> {
@@ -405,8 +414,9 @@ pub fn run(options: SeedOptions) -> Result<()> {
         file.take(65_537).read_to_end(&mut optics)?;
     }
     let profile = format!(
-        "{}:{}:{}:{:x}:{:x}",
+        "{}:{}:orbit-through-{MAX_ORBIT_TURN}:{}:{}:{:x}:{:x}",
         injection::ALGORITHM,
+        injection::EARLY_TUNE_ALGORITHM,
         calibration.sha256,
         injection::OPTICS_TABLE_SHA256,
         Sha256::digest(&optics),
@@ -463,8 +473,9 @@ pub fn run(options: SeedOptions) -> Result<()> {
                             path
                         }
                     };
-                    let shot = build_shot(&archive, &item, &inventory.sources, &calibration)?;
-                    recent::upsert_shot(&options.state_dir, &shot)
+                    let (shot, early) =
+                        build_shot(&archive, &item, &inventory.sources, &calibration)?;
+                    recent::upsert_shot_with_early(&options.state_dir, &shot, &early)
                 })();
                 match seed {
                     Ok(()) => {
@@ -631,6 +642,47 @@ mod tests {
         assert_eq!(shot.planes["H"].orbit.len(), 60);
         assert_eq!(shot.planes["H"].orbit[2], None); // HP105 is absent in the partial archive.
         assert_eq!(shot.planes["H"].tune.delta, None);
+        assert_eq!(shot.early_tune_evidence, Some("archive_gate"));
+        let tune = &shot.planes["H"].early_trajectory;
+        assert_eq!(tune.first().unwrap().turn_start_1, 2);
+        assert!(tune.iter().filter(|w| w.turn_stop_1 > 512).all(|w| {
+            w.q.is_none()
+                && w.reasons
+                    .iter()
+                    .any(|r| r == "archive_beam_gate_does_not_cover_window")
+        }));
+        let Read::Page(range) = recent::read(
+            &state,
+            20,
+            OrbitSlice::Range {
+                start: 2,
+                end: 1000,
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(range.shots[0].planes["H"].orbit_counts[0], 511);
+        assert_eq!(range.shots[0].planes["H"].orbit_counts[2], 0);
+        let Read::Page(outside) = recent::read(
+            &state,
+            20,
+            OrbitSlice::Range {
+                start: 513,
+                end: 1000,
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(
+            outside.shots[0].planes["H"]
+                .orbit
+                .iter()
+                .all(Option::is_none)
+        );
         fs::remove_file(&archive).unwrap();
         run(second).unwrap();
         assert!(matches!(
