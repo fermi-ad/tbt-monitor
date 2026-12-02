@@ -17,6 +17,9 @@ by the task or question they answer.
 
 ## Offline research workflows
 
+- The [injection transient study](../scripts/injection_study/README.md) replays
+  verified captures against an explicit optics table and groups measurements by
+  machine setting.
 - [Spark workflows](SPARK.md): CPU/GPU batch analysis, autosweep, and Best-BPM
   mining.
 - [Poster analysis](POSTER_ANALYSIS.md): publication-oriented analysis and
@@ -26,6 +29,8 @@ by the task or question they answer.
 
 ## Understand the system
 
+- The [physics-question log](PHYSICS_QUESTIONS.md) connects each change to a
+  measurement, its validation evidence, and its present limit.
 - [Architecture](ARCHITECTURE.md): modules, data flow, timing, and artifact
   contracts.
 - [Design decisions](DESIGN_DECISIONS.md): rationale and important tradeoffs.

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpillInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_modes: Option<InjectionModes>,
     pub schema_version: u32,
     pub acquisition_id: String,
     pub source_time_ms: u64,
@@ -13,6 +15,15 @@ pub struct SpillInput {
     #[serde(default)]
     pub warnings: Vec<String>,
 }
+/// Acquisition-time test-mode readbacks for the fixed-window injection estimate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InjectionModes {
+    pub interval_start_ms: u64,
+    pub interval_end_ms: u64,
+    pub global: crate::archive::gate::ModeEvidence,
+    pub digitizers: BTreeMap<String, crate::archive::gate::ModeEvidence>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceInput {
     pub id: String,
@@ -43,6 +54,8 @@ pub struct TuneResult {
     pub processing_ms: u64,
     pub superseded_acquisitions: u64,
     pub effective_spec: MeasurementSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<super::injection::InjectionResult>,
     pub sources: Vec<SourceProvenance>,
     pub planes: BTreeMap<String, PlaneResult>,
     pub warnings: Vec<String>,
@@ -56,6 +69,19 @@ pub struct SourceProvenance {
     pub sample_count: usize,
     pub intensity_sample_count: Option<usize>,
 }
+impl From<&TraceInput> for SourceProvenance {
+    fn from(trace: &TraceInput) -> Self {
+        Self {
+            id: trace.id.clone(),
+            source_key: trace.source_key.clone(),
+            source_stream_id: trace.source_stream_id.clone(),
+            intensity_stream_id: trace.intensity_stream_id.clone(),
+            sample_count: trace.samples.len(),
+            intensity_sample_count: trace.intensity.as_ref().map(Vec::len),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlaneResult {
     pub state: String,

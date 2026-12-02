@@ -51,7 +51,7 @@ use crate::tune::runtime::{Source, SourceConfig};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(400);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-const MODE_KEY: &str = "{BPM}:DSP_TEST_MODE_R";
+pub(crate) const MODE_KEY: &str = "{BPM}:DSP_TEST_MODE_R";
 const MODE_HISTORY_LIMIT: usize = 256;
 const SOURCE_COUNT: usize = 120;
 const WATCHDOG_MS: u64 = 60_000;
@@ -181,7 +181,7 @@ fn cursor_key(source: &Source) -> String {
     format!("{}|{}", endpoint(source), source.position_key)
 }
 
-fn board_number(digitizer: &str) -> Result<u32> {
+pub(crate) fn board_number(digitizer: &str) -> Result<u32> {
     let number: u32 = digitizer
         .strip_prefix("digit")
         .ok_or_else(|| anyhow!("digitizer must be digitNN: {digitizer}"))?
@@ -210,7 +210,7 @@ fn bpm_ip(source: &Source) -> String {
     )
 }
 
-fn channel_matches_board(number: u32, plane: &str, channel: u32) -> bool {
+pub(crate) fn channel_matches_board(number: u32, plane: &str, channel: u32) -> bool {
     let house = number / 10;
     let offset = if house % 2 == 0 {
         4 - number % 10
@@ -460,7 +460,7 @@ fn wait_until(deadline_ms: u64, heartbeat: Option<&Heartbeat>) -> Result<()> {
     progress(heartbeat)
 }
 
-struct Remote {
+pub(crate) struct Remote {
     url: String,
     connection: Option<redis::Connection>,
     retry_after: Instant,
@@ -471,7 +471,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn new(url: String) -> Self {
+    pub(crate) fn new(url: String) -> Self {
         Self {
             url,
             connection: None,
@@ -1077,7 +1077,7 @@ fn decode_mode(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-fn unknown_mode(reason: impl Into<String>) -> ModeEvidence {
+pub(crate) fn unknown_mode(reason: impl Into<String>) -> ModeEvidence {
     ModeEvidence {
         qualified: false,
         reason: reason.into(),
@@ -1085,7 +1085,7 @@ fn unknown_mode(reason: impl Into<String>) -> ModeEvidence {
     }
 }
 
-fn mode_history(
+pub(crate) fn mode_history(
     remote: &mut Remote,
     key: &str,
     start: u64,
@@ -1192,15 +1192,24 @@ fn mode_interval(event: &[Option<Position>], policy: &ArchivePolicy) -> Result<(
         .map(|p| p.quality.sample_count)
         .max()
         .unwrap_or(0);
+    Ok(waveform_mode_interval(min_ms, max_ms, max_samples, policy))
+}
+
+pub(crate) fn waveform_mode_interval(
+    min_ms: u64,
+    max_ms: u64,
+    max_samples: usize,
+    policy: &ArchivePolicy,
+) -> (u64, u64) {
     let duration_ms = (max_samples as f64 * policy.turn_period_us / 1000.0).ceil() as u64;
-    Ok((
+    (
         min_ms
             .saturating_sub(duration_ms)
             .saturating_sub(policy.mode_guard_ms),
         max_ms
             .saturating_add(duration_ms)
             .saturating_add(policy.mode_guard_ms),
-    ))
+    )
 }
 
 struct Qualified {

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::analysis;
+use super::injection_output::{FastFeed, MeasuredInput};
 use super::redis_io::{self, PREFIX, Publisher, StreamEntry, now_ms};
 use super::{
     AcceptedSpec, MeasurementSpec, PlaneResult, SourceProvenance, SpecReceipt, SpecRequest,
@@ -30,7 +31,7 @@ const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const SOURCE_TIMEOUT: Duration = Duration::from_millis(500);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
-fn software_version() -> String {
+pub(super) fn software_version() -> String {
     format!(
         "{}+{}",
         env!("CARGO_PKG_VERSION"),
@@ -186,7 +187,7 @@ fn validate_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-fn redis_url(host: &str, port: u16, db: u32) -> String {
+pub(super) fn redis_url(host: &str, port: u16, db: u32) -> String {
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
@@ -196,7 +197,7 @@ fn redis_url(host: &str, port: u16, db: u32) -> String {
 }
 
 impl Source {
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         redis_url(&self.host, self.port, self.db)
     }
     fn cache_key(&self, key: &str) -> String {
@@ -378,7 +379,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         .with_context(|| format!("decode {}", path.display()))
 }
 
-fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(super) fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -429,7 +430,7 @@ struct AcquisitionCache {
 
 #[derive(Default)]
 struct SourceMailbox {
-    newest: Option<SpillInput>,
+    newest: Option<Arc<MeasuredInput>>,
     superseded: u64,
     error: Option<String>,
 }
@@ -719,7 +720,14 @@ fn select_coherent(
     Some((target, pairs))
 }
 
-fn acquisition_loop(config: SourceConfig, mailbox: Arc<Mutex<SourceMailbox>>) {
+fn acquisition_loop(
+    config: SourceConfig,
+    mailbox: Arc<Mutex<SourceMailbox>>,
+    fast: FastFeed,
+    recent: Option<super::recent_feed::RecentFeed>,
+    modes: Arc<super::injection_modes::ModeReader>,
+    mut previous: Option<Arc<MeasuredInput>>,
+) {
     let cache = Arc::new(Mutex::new(AcquisitionCache::default()));
     let mut endpoints: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for source in &config.sources {
@@ -735,6 +743,7 @@ fn acquisition_loop(config: SourceConfig, mailbox: Arc<Mutex<SourceMailbox>>) {
         thread::spawn(move || source_reader(url, keys, shared));
     }
     let mut last_completed = String::new();
+    let mut previous_errors = BTreeMap::new();
     let mut mode_unqualified = false;
     let mut mode_retry_at = Instant::now();
     let mut settling: Option<(u64, String, Instant, Instant)> = None;
@@ -745,15 +754,20 @@ fn acquisition_loop(config: SourceConfig, mailbox: Arc<Mutex<SourceMailbox>>) {
             (select_coherent(&config, &cache), cache.errors.clone())
         };
         if !errors.is_empty() {
-            mailbox.lock().unwrap().error = Some(format!(
+            let message = format!(
                 "raw source unavailable: {}",
                 errors
                     .iter()
                     .map(|(url, error)| format!("{url}: {error}"))
                     .collect::<Vec<_>>()
                     .join("; ")
-            ));
+            );
+            if errors != previous_errors {
+                fast.unavailable(message.clone());
+            }
+            mailbox.lock().unwrap().error = Some(message);
         }
+        previous_errors = errors.clone();
         let Some((target, pairs)) = selected else {
             continue;
         };
@@ -876,6 +890,7 @@ fn acquisition_loop(config: SourceConfig, mailbox: Arc<Mutex<SourceMailbox>>) {
                 });
             }
             let input = SpillInput {
+                injection_modes: None,
                 schema_version: 1,
                 acquisition_id: acquisition.clone(),
                 source_time_ms: target,
@@ -890,13 +905,29 @@ fn acquisition_loop(config: SourceConfig, mailbox: Arc<Mutex<SourceMailbox>>) {
         let mut slot = mailbox.lock().unwrap();
         match captured {
             Ok(input) => {
+                let input = Arc::new(MeasuredInput::live(input, Arc::clone(&modes)));
+                if previous
+                    .as_ref()
+                    .is_none_or(|prior| !same_input_content(prior, &input))
+                {
+                    let refresh = previous
+                        .as_ref()
+                        .is_some_and(|prior| prior.acquisition_id == input.acquisition_id);
+                    fast.submit(Arc::clone(&input), refresh);
+                    if let Some(recent) = &recent {
+                        recent.offer(&input);
+                    }
+                }
+                previous = Some(Arc::clone(&input));
                 if slot.newest.replace(input).is_some() {
                     slot.superseded += 1;
                 }
                 slot.error = None;
             }
             Err(error) => {
-                slot.error = Some(format!("capture failed: {error:#}"));
+                let message = format!("capture failed: {error:#}");
+                fast.unavailable(message.clone());
+                slot.error = Some(message);
             }
         }
         last_completed = signature;
@@ -954,14 +985,14 @@ fn validate_input(input: &SpillInput) -> Result<()> {
 }
 
 struct Job {
-    input: Arc<SpillInput>,
+    input: Arc<MeasuredInput>,
     accepted: AcceptedSpec,
     generation: u64,
     kind: String,
     superseded: u64,
 }
 struct Completed {
-    input: Arc<SpillInput>,
+    input: Arc<MeasuredInput>,
     result: TuneResult,
     persistence_error: Option<String>,
 }
@@ -982,14 +1013,7 @@ fn compute(job: Job) -> Completed {
         .input
         .traces
         .iter()
-        .map(|trace| SourceProvenance {
-            id: trace.id.clone(),
-            source_key: trace.source_key.clone(),
-            source_stream_id: trace.source_stream_id.clone(),
-            intensity_stream_id: trace.intensity_stream_id.clone(),
-            sample_count: trace.samples.len(),
-            intensity_sample_count: trace.intensity.as_ref().map(Vec::len),
-        })
+        .map(SourceProvenance::from)
         .collect();
     Completed {
         input: Arc::clone(&job.input),
@@ -1007,6 +1031,7 @@ fn compute(job: Job) -> Completed {
             processing_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
             superseded_acquisitions: job.superseded,
             effective_spec: job.accepted.spec,
+            injection: job.input.injection().cloned(),
             sources,
             planes,
             warnings,
@@ -1127,6 +1152,7 @@ fn error_result(
         processing_ms: 0,
         superseded_acquisitions: 0,
         effective_spec: accepted.spec.clone(),
+        injection: None,
         sources: vec![],
         planes: unavailable_planes(message),
         warnings: vec![message.into()],
@@ -1181,10 +1207,10 @@ pub fn serve(options: ServeOptions) -> Result<()> {
     fs::create_dir_all(&options.state_dir)?;
     let mut settings = SettingsState::load_or_create(&options.state_dir)?;
     let latest_input_path = options.state_dir.join("latest-input.json");
-    let mut latest_input: Option<Arc<SpillInput>> = if latest_input_path.exists() {
+    let mut latest_input: Option<Arc<MeasuredInput>> = if latest_input_path.exists() {
         let input: SpillInput = read_json(&latest_input_path)?;
         validate_input(&input)?;
-        Some(Arc::new(input))
+        Some(Arc::new(MeasuredInput::new(input)))
     } else {
         None
     };
@@ -1218,7 +1244,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         latest_result = Some(Arc::new(error_result(
             &settings.accepted,
             generation,
-            latest_input.as_deref(),
+            latest_input.as_deref().map(MeasuredInput::spill),
             if latest_input.is_some() {
                 "restoring retained input after an interrupted or failed generation"
             } else {
@@ -1231,7 +1257,16 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         .map(|input| (Arc::clone(input), "restored".to_string()));
     let mailbox = Arc::new(Mutex::new(SourceMailbox::default()));
     let source_mailbox = Arc::clone(&mailbox);
-    thread::spawn(move || acquisition_loop(config, source_mailbox));
+    let fast = FastFeed::start(options.redis_url.clone(), config.sources.clone())?;
+    let modes = Arc::new(super::injection_modes::ModeReader::new(&config)?);
+    let restored = latest_input.clone();
+    let recent = super::recent_feed::RecentFeed::start(options.state_dir.clone(), &config)
+        .map_err(|error| eprintln!("Recent injection history ingestion unavailable: {error:#}"))
+        .ok();
+    if let (Some(input), Some(recent)) = (&restored, &recent) {
+        recent.offer(input);
+    }
+    thread::spawn(move || acquisition_loop(config, source_mailbox, fast, recent, modes, restored));
     let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Job>(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<Completed>(1);
     let persisted_input_path = latest_input_path.clone();
@@ -1239,7 +1274,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
         while let Ok(job) = jobs_rx.recv() {
             let mut completed = compute(job);
             // Large raw-array serialization runs off the controls/heartbeat loop.
-            if let Err(error) = atomic_json(&persisted_input_path, completed.input.as_ref()) {
+            if let Err(error) = completed.input.persist(&persisted_input_path) {
                 completed.persistence_error =
                     Some(format!("raw input persistence failed: {error:#}"));
             }
@@ -1276,7 +1311,6 @@ pub fn serve(options: ServeOptions) -> Result<()> {
                     } else {
                         "live"
                     };
-                    let input = Arc::new(input);
                     latest_input = Some(Arc::clone(&input));
                     if pending.replace((input, kind.into())).is_some() {
                         superseded = superseded.saturating_add(1);
@@ -1291,7 +1325,7 @@ pub fn serve(options: ServeOptions) -> Result<()> {
             latest_result = Some(Arc::new(error_result(
                 &settings.accepted,
                 generation,
-                latest_input.as_deref(),
+                latest_input.as_deref().map(MeasuredInput::spill),
                 &error,
             )));
             last_error = Some(error);
@@ -1528,7 +1562,7 @@ pub fn analyze_file(
     };
     spec.validate()?;
     let completed = compute(Job {
-        input: Arc::new(input),
+        input: Arc::new(MeasuredInput::new(input)),
         accepted: AcceptedSpec { revision: 0, spec },
         generation: 1,
         kind: "replay".into(),
@@ -1676,6 +1710,7 @@ fn load_captured_bundle(
         });
     }
     let input = SpillInput {
+        injection_modes: None,
         schema_version: 1,
         acquisition_id: format!("captured:{target}"),
         source_time_ms: target,
@@ -1925,6 +1960,7 @@ mod tests {
     #[test]
     fn raw_samples_roundtrip_keeps_length_and_nonfinite_gap() {
         let input = SpillInput {
+            injection_modes: None,
             schema_version: 1,
             acquisition_id: "test".into(),
             source_time_ms: 123,

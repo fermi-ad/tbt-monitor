@@ -2,6 +2,11 @@
 
 -
 
+## Physics question
+
+- Link the dated entry for this change in `docs/PHYSICS_QUESTIONS.md` at the revision under review.
+- Identify the measurement, reference, or failure case used to check the answer.
+
 ## Behavior and scope
 
 - User-visible behavior:

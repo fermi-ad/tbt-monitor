@@ -1,0 +1,77 @@
+# Use with tune-history-compose.yml. The processor owns the existing tune-state
+# volume. Provision recent-injections/ inside it as 10001:10001, mode 2770.
+# UID 1000 already owns the read-only archive reader key. The query sidecar
+# mounts its state read-only, including when it has group read permission.
+services:
+  history:
+    group_add: ["10001"]
+  recent-seed:
+    image: ${TUNE_PROCESSOR_IMAGE:?pin the tested processor image by digest}
+    platform: linux/amd64
+    network_mode: host
+    user: "1000:1000"
+    group_add: ["10001"]
+    command:
+      - recent-seed
+      - --state-dir
+      - /state
+      - --saved-state-dir
+      - /saved-state
+      - --archive-state-dir
+      - /archive-state
+      - --archive-ssh-host
+      - ${TUNE_REPLAY_SSH_HOST:?set the existing archive reader host}
+      - --archive-identity-file
+      - /replay-ssh/id_ed25519
+      - --archive-known-hosts
+      - /replay-ssh/known_hosts
+      - --poll-seconds
+      - "30"
+    volumes:
+      - tune-state:/saved-state:ro
+      - type: bind
+        # Resolve the tune-state volume Mountpoint on the running Docker host.
+        source: ${TUNE_RECENT_STATE_DIR:?set the actual tune-state recent-injections subdirectory}
+        target: /state/recent-injections
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_ARCHIVE_STATE_DIR:?set the existing catalog directory}
+        target: /archive-state
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_REPLAY_SSH_DIR:?set the existing archive reader credential directory}
+        target: /replay-ssh
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_SOURCE_INVENTORY:?set the processor source inventory file}
+        target: /app/config/tune_sources.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_ORBIT_CALIBRATION:?set the generated fleet testmode.json file}
+        target: /app/config/testmode.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_INJECTION_OPTICS:?set the processor optics file}
+        target: /etc/tbt/injection-optics.csv
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    tmpfs:
+      - /tmp:size=550m,mode=1777
+    environment:
+      RAYON_NUM_THREADS: "1"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 64
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

@@ -8,7 +8,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
 COPY proto ./proto
 COPY src ./src
-RUN cargo build --release --locked --bin tbt-processor --features tune-history-rpc
+RUN cargo build --release --locked --features tune-history-rpc \
+    --bin tbt-processor --bin tbt-injection-ledger
 
 FROM --platform=$TARGETPLATFORM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client \
@@ -17,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd --uid 10001 --create-home processor \
     && mkdir /state && chown processor:processor /state
 COPY --from=builder /build/target/release/tbt-processor /usr/local/bin/tbt-processor
+COPY --from=builder /build/target/release/tbt-injection-ledger /usr/local/bin/tbt-injection-ledger
 USER 10001:10001
 VOLUME ["/state"]
 ENTRYPOINT ["tbt-processor"]

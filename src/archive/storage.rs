@@ -1356,6 +1356,22 @@ fn file_sha256(path: &Path) -> Result<String> {
 /// Verify archive structure and every raw payload before it can be exported or
 /// acknowledged by an offloader. No archive entry is unpacked by this function.
 pub fn verify_archive(path: &Path) -> Result<Value> {
+    Ok(verify_archive_prefixes(path, 0)?.0)
+}
+
+/// Verify the whole archive with the same checks as the offloader, optionally
+/// retaining a short byte prefix from each verified position payload in memory.
+pub(crate) fn verify_archive_prefixes(
+    path: &Path,
+    prefix_samples: usize,
+) -> Result<(Value, BTreeMap<String, Vec<u8>>)> {
+    ensure!(
+        prefix_samples <= 1000,
+        "archive position prefix exceeds 1000 turns"
+    );
+    let prefix_bytes = 4 * prefix_samples;
+    let mut prefixes = BTreeMap::new();
+    let mut manifest_sha = String::new();
     let metadata = regular_file(path)?;
     ensure!(
         metadata.len() <= MAX_ARCHIVE_BYTES,
@@ -1387,6 +1403,7 @@ pub fn verify_archive(path: &Path) -> Result<Value> {
             );
             let mut bytes = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut bytes)?;
+            manifest_sha = format!("{:x}", Sha256::digest(&bytes));
             let manifest: Value = serde_json::from_slice(&bytes)?;
             let info = manifest_info(&manifest)?;
             parsed = Some((manifest, info));
@@ -1407,6 +1424,7 @@ pub fn verify_archive(path: &Path) -> Result<Value> {
             let mut sha = Sha256::new();
             let mut fnv = 0xcbf29ce484222325u64;
             let mut count = 0u64;
+            let mut prefix = Vec::with_capacity(prefix_bytes);
             let mut buffer = [0u8; 64 * 1024];
             loop {
                 let size = entry.read(&mut buffer)?;
@@ -1414,6 +1432,9 @@ pub fn verify_archive(path: &Path) -> Result<Value> {
                     break;
                 }
                 sha.update(&buffer[..size]);
+                if prefix.len() < prefix_bytes {
+                    prefix.extend_from_slice(&buffer[..size.min(prefix_bytes - prefix.len())]);
+                }
                 if expected.fnv1a64.is_some() {
                     for byte in &buffer[..size] {
                         fnv = (fnv ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
@@ -1425,6 +1446,9 @@ pub fn verify_archive(path: &Path) -> Result<Value> {
                 count == expected.bytes && format!("{:x}", sha.finalize()) == expected.sha256,
                 "archive payload SHA256 mismatch"
             );
+            if prefix_bytes > 0 {
+                prefixes.insert(name, prefix);
+            }
             if let Some(expected_fnv) = &expected.fnv1a64 {
                 ensure!(
                     format!("{fnv:016x}") == *expected_fnv,
@@ -1455,12 +1479,13 @@ pub fn verify_archive(path: &Path) -> Result<Value> {
             "unexpected data after tar terminator"
         );
     }
-    Ok(
+    Ok((
         json!({"valid":true,"sha256":file_sha256(path)?,"bytes":metadata.len(),
         "target_ms":info.target_ms,"capture_status":info.capture_status,
         "captured_streams":info.payloads.len(),"requested_streams":info.inventory.len(),
-        "raw_payload_bytes":info.raw_bytes,"manifest":manifest}),
-    )
+        "raw_payload_bytes":info.raw_bytes,"manifest":manifest,"manifest_sha256":manifest_sha}),
+        prefixes,
+    ))
 }
 
 /// Export a verified archive to an ordinary native captured-spill directory.

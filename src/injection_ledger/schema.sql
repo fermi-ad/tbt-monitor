@@ -1,0 +1,17 @@
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+CREATE TABLE IF NOT EXISTS metadata(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cursors(name TEXT PRIMARY KEY,run_id TEXT NOT NULL,entry_id TEXT NOT NULL,epoch INTEGER NOT NULL,counter INTEGER);
+CREATE TABLE IF NOT EXISTS gaps(source TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER,reason TEXT NOT NULL,UNIQUE(source,start_ms,reason));
+CREATE INDEX IF NOT EXISTS gap_times ON gaps(start_ms,end_ms);
+CREATE TABLE IF NOT EXISTS health(source TEXT PRIMARY KEY,checked_ms INTEGER NOT NULL,error TEXT);
+CREATE TABLE IF NOT EXISTS modes(start_ms INTEGER PRIMARY KEY,end_ms INTEGER NOT NULL,mode TEXT NOT NULL,evidence TEXT NOT NULL,offset_ms INTEGER NOT NULL,tolerance_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pulses(endpoint TEXT NOT NULL,stream_key TEXT NOT NULL,epoch INTEGER NOT NULL,entry_id TEXT NOT NULL,event_ns INTEGER NOT NULL,event_ms INTEGER NOT NULL,counter INTEGER,counter_id TEXT,seen_ms INTEGER NOT NULL,redis_run TEXT NOT NULL,wire_format TEXT NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(endpoint,stream_key,epoch,entry_id));
+CREATE INDEX IF NOT EXISTS pulse_times ON pulses(event_ms);
+CREATE TABLE IF NOT EXISTS publications(endpoint TEXT NOT NULL,stream_key TEXT NOT NULL,epoch INTEGER NOT NULL,entry_id TEXT NOT NULL,acquisition_id TEXT NOT NULL,source_ms INTEGER NOT NULL,seen_ms INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(endpoint,stream_key,epoch,entry_id));
+CREATE INDEX IF NOT EXISTS publication_times ON publications(source_ms);
+CREATE TABLE IF NOT EXISTS rejected_inputs(source TEXT NOT NULL,epoch INTEGER NOT NULL,entry_id TEXT NOT NULL,error TEXT NOT NULL,seen_ms INTEGER NOT NULL,PRIMARY KEY(source,epoch,entry_id));
+CREATE TABLE IF NOT EXISTS captures(catalog TEXT NOT NULL,epoch INTEGER NOT NULL,decision_seq INTEGER NOT NULL,target_ms INTEGER NOT NULL,kind TEXT NOT NULL,created_ms INTEGER NOT NULL,details TEXT NOT NULL,PRIMARY KEY(catalog,epoch,decision_seq));
+CREATE INDEX IF NOT EXISTS capture_times ON captures(target_ms);
+CREATE TABLE IF NOT EXISTS receipts(kind TEXT NOT NULL,client TEXT NOT NULL,acquisition_id TEXT NOT NULL,published_ms INTEGER NOT NULL,observed_ms INTEGER NOT NULL,PRIMARY KEY(kind,client,acquisition_id,published_ms));
+CREATE TABLE IF NOT EXISTS rendered_planes(client TEXT NOT NULL,acquisition_id TEXT NOT NULL,published_ms INTEGER NOT NULL,plane TEXT NOT NULL,observed_ms INTEGER NOT NULL,PRIMARY KEY(client,acquisition_id,published_ms,plane));
