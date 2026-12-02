@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/tune-tui/target/
 
 # OS/editor cruft
 .DS_Store

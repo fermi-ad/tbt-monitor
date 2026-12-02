@@ -1,0 +1,12 @@
+[package]
+name = "tui-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ratatui.workspace = true
+crossterm.workspace = true
+libc = "0.2"
+pv-registry = { path = "../pv-registry" }

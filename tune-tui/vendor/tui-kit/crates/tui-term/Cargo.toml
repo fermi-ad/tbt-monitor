@@ -1,0 +1,14 @@
+[package]
+name = "tui-term"
+description = "Terminal setup, graphics probe, pacing and frame period for the instrumentation TUIs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+libc.workspace = true
+tui-gfx = { path = "../tui-gfx" }

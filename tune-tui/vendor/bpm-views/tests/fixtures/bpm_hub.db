@@ -1,0 +1,158 @@
+# bpm-hub's own loopback records, served next to tui-kit's test-support
+# fixtures/test_pva.db (tests/common/mod.rs loads both). These are the records
+# the old in-repo test_pva.db had and the kit's does not; they were lost in
+# 0.17.0 when the kit's fixture replaced ours. No name here may repeat one of
+# the kit's: softIoc refuses a duplicate record.
+#
+# Integer scalar and int32/uint32 arrays (dring_puts writes WAVEL and WAVEU):
+record(longout, "TST:PVA:LONGOUT") {
+    field(DESC, "Integer register output (int32 scalar)")
+    field(VAL,  "7")
+    field(EGU,  "counts")
+}
+record(waveform, "TST:PVA:WAVEL") {
+    field(DESC, "Int32 waveform [8]")
+    field(NELM, "8")
+    field(FTVL, "LONG")
+}
+record(waveform, "TST:PVA:WAVEU") {
+    field(DESC, "Uint32 waveform [8]")
+    field(NELM, "8")
+    field(FTVL, "ULONG")
+}
+# Booster crate 21 settings, as booster-bpms' redis-pvxs-ioc serves them
+# (docs/booster-pv-formats.md): the :SET PV is target and readback at once.
+# NELM 1 serves a scalar (QSRV: one element = not an array). Loaded with the
+# live values of 2026-11-13. For the Settings panel's loopback put tests.
+record(waveform, "BOOSTER:BPM:BPM_NUMBERS_21:SET") {
+    field(NELM, "1")
+    field(FTVL, "USHORT")
+    field(INP,  [29])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:FLASH_ORBIT_NAVG_21:SET") {
+    field(NELM, "1")
+    field(FTVL, "ULONG")
+    field(INP,  [8])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:ORBIT_GROUP_PARAMS_21:SET") {
+    field(NELM, "4")
+    field(FTVL, "ULONG")
+    field(INP,  [6, 72, 30, 150])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:SMOOTH_ORBIT_PARAMS_21:SET") {
+    field(NELM, "3")
+    field(FTVL, "USHORT")
+    field(INP,  [29, 1, 0])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:BPM_OFFSETS_21:SET") {
+    field(NELM, "30")
+    field(FTVL, "FLOAT")
+    field(INP,  [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])
+    field(PINI, "YES")
+}
+# The control words: the real IOC answers a command with a status word
+# (bit 0 = on); these just echo what was written.
+record(waveform, "BOOSTER:BPM:crate21:DAQ_CONTROL_STATUS") {
+    field(NELM, "1")
+    field(FTVL, "ULONG")
+    field(INP,  [1])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:crate21:SMOOTH_ORBIT_CONTROL_STATUS") {
+    field(NELM, "1")
+    field(FTVL, "ULONG")
+    field(INP,  [1])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:crate21:CLOSED_ORBIT_CONTROL_STATUS") {
+    field(NELM, "1")
+    field(FTVL, "ULONG")
+    field(INP,  [1])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:HPST21L:CONTROL_STATUS") {
+    field(NELM, "1")
+    field(FTVL, "ULONG")
+    field(INP,  [1])
+    field(PINI, "YES")
+}
+# Booster crate 21 per-BPM flash-orbit intensity, as booster-bpms' redis-pvxs-ioc
+# serves it (services 0.10.2: BPM:<BPM>:FLASH_ORBIT_INT, float32 scalar, 0 = no
+# data). NELM 1 serves a scalar, as above. Made-up values 100.5 + k (k = roster
+# order), not a live capture. For the Booster page's loopback feed test.
+record(waveform, "BOOSTER:BPM:HP21L:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [100.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:VP21L:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [101.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:HP21S:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [102.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:VP21S:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [103.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:HP22L:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [104.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:VP22L:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [105.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:HP22S:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [106.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:VP22S:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [107.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:HP23L:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [108.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:VP23L:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [109.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:HP23S:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [110.5])
+    field(PINI, "YES")
+}
+record(waveform, "BOOSTER:BPM:VP23S:FLASH_ORBIT_INT") {
+    field(NELM, "1")
+    field(FTVL, "FLOAT")
+    field(INP,  [111.5])
+    field(PINI, "YES")
+}

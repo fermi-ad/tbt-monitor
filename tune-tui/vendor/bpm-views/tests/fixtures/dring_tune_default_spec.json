@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "profile": "paper-best-n-v1",
+  "analysis_start_turn": 0,
+  "analysis_end_turn": 50000,
+  "selection_end_turn": 15000,
+  "turn_period_us": 1.69,
+  "planes": {
+    "H": {
+      "enabled": true,
+      "mode": "best_n",
+      "n": 5,
+      "members": [],
+      "selection_band": [
+        0.6,
+        0.7
+      ],
+      "trajectory_band": [
+        0.62,
+        0.68
+      ]
+    },
+    "V": {
+      "enabled": true,
+      "mode": "best_n",
+      "n": 12,
+      "members": [],
+      "selection_band": [
+        0.67,
+        0.75
+      ],
+      "trajectory_band": [
+        0.69,
+        0.74
+      ]
+    }
+  },
+  "selection": {
+    "window_turns": 4096,
+    "step_turns": 256,
+    "padding_factor": 2,
+    "mean_subtract": true,
+    "window": "hann",
+    "normalization": "none",
+    "normalization_floor": 1e-12,
+    "cache_precision": "float16"
+  },
+  "trajectory": {
+    "window_turns": 4096,
+    "step_turns": 256,
+    "padding_factor": 1,
+    "mean_subtract": true,
+    "window": "hann",
+    "normalization": "rms",
+    "normalization_floor": 1e-12,
+    "cache_precision": "float32"
+  },
+  "search": {
+    "fit_windows": 8,
+    "beam_width": 64,
+    "tune_tolerance_bins": 4.0,
+    "tune_tolerance_min": 0.002,
+    "later_support_half_width": 0.0025,
+    "score": {
+      "prominence_scale": 12.0,
+      "visibility_threshold": 4.0,
+      "stability_scale": 0.006,
+      "consensus_neutral": 0.5,
+      "digitizer_weight": 0.65,
+      "ring_span_weight": 0.35,
+      "ring_order_scale": 1000.0,
+      "ambiguity_ratio_start": 0.6,
+      "ambiguity_weight": 0.5,
+      "ambiguity_cap": 0.25,
+      "local_peak_weights": [
+        0.75,
+        0.25
+      ],
+      "peak_quality_weights": [
+        0.7,
+        0.3
+      ],
+      "window_weights": [
+        0.35,
+        0.2,
+        0.15,
+        0.1,
+        0.1,
+        0.1
+      ],
+      "aggregate_weights": [
+        0.6,
+        0.25,
+        0.15
+      ],
+      "log_power_floor": 1e-24,
+      "mad_scale": 1.4826,
+      "mad_floor": 1e-9
+    }
+  },
+  "tracking": {
+    "enabled": true,
+    "injection_window_turns": 4096,
+    "half_width": 0.005,
+    "max_step": 0.005
+  },
+  "quality": {
+    "min_peak_confidence": 2.0,
+    "require_intensity": true,
+    "beam_threshold_override": null,
+    "min_beam_fraction": 0.95,
+    "suppress_synthetic": true,
+    "stale_after_ms": 30000
+  }
+}
