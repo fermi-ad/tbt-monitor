@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use app::App;
 use data::{MAX_SHOTS, TurnRange};
-use ioc::{Ioc, RecentQuery, Replay};
+use ioc::{Ioc, RecentQuery, Replay, Waveforms};
 use prefs::{Preferences, Screen, preferences_path};
 
 #[derive(Parser)]
@@ -110,13 +110,17 @@ fn main() -> Result<()> {
 
 fn once(cli: &Cli, ioc: &Ioc, prefs: &Preferences) -> Result<Value> {
     if let (Some(id), Some(generation)) = (&cli.capture, cli.generation) {
+        let saved = ioc.capture_raw(id, generation, prefs.range)?;
         if !cli.refit {
-            return ioc.capture_raw(id, generation, prefs.range);
+            return Ok(saved);
         }
+        ensure!(
+            Waveforms::from_metadata(&saved["meta"]).available(),
+            "This saved result has no retained waveforms. Refit is unavailable."
+        );
         let spec = cli
             .refit_threshold
             .map(|threshold| -> Result<_> {
-                let saved = ioc.capture_raw(id, generation, prefs.range)?;
                 let result = &saved["result"];
                 let capture = result.get("capture").unwrap_or(result);
                 ioc::private_threshold(&capture["effective_spec"], threshold)

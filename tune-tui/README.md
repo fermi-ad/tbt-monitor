@@ -1,9 +1,11 @@
 # Delivery Ring tune and orbit in Ghostty
 
-Run the CLX launcher from a Ghostty terminal. The viewer opens on the recent
-injection tune plot. It reads the Delivery Ring IOC at `10.200.12.21:5075`
-and displays the accepted measurement spec. Shared measurement settings
-are applied in BPM Hub.
+On CLX, place `scripts/launch-tune-tui` and `scripts/tune-tui.image` in the
+same directory and run `./launch-tune-tui` from Ghostty. The launcher pulls
+the pinned image into your CLX scratch directory. The viewer opens on the
+recent injection tune plot and reads the Delivery Ring IOC directly at
+`10.200.12.21:5075`. It displays the accepted measurement spec. Shared
+measurement settings are applied in BPM Hub.
 
 ## Controls
 
@@ -30,8 +32,11 @@ missing coverage from quality rejections. Orbit uses the named beam order
 and reports the number of valid turns when the IOC provides counts. HP201
 and VP204 remain at their physical slots when either reading is missing.
 
-Older saved shots without verified retained waveforms show **Recorded
-only**. Press **f** to request a private refit of the selected generation.
+The current Delivery Ring IOC serves recorded tune results in **Saved
+shots** and range-specific orbit in the rolling **Live** view. A saved shot
+shows **Recorded only** when the IOC has no retained waveforms for that
+generation. Saved-shot orbit and private refits become available as the IOC
+serves those data. Press **f** to refit a saved result with retained waveforms.
 Launch with `--refit-threshold COUNTS` to use a different beam threshold for
 that refit. Press **f** again after it completes to compare against the
 recorded result. A refit never changes shared settings.
