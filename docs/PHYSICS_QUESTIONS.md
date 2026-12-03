@@ -270,3 +270,29 @@ centers, and 16 reached 929.5. The 19:52:34 UTC shot was selected to
 demonstrate the longest consecutive late segment in that sample. Its 14
 rejected centers from 473.5 through 785.5 form a gap. Its six accepted
 centers from 809.5 through 929.5 form a second magenta segment in Ghostty.
+
+## 2026-12-03 — Which archived injections have measurable tune throughout the first 1,000 turns?
+
+Count accepted fits in the 37 scheduled, 128-turn windows in each plane.
+The starts are 2, 26, and so on through 866. The last window spans 866–993
+and has center 929.5. A dual-plane match needs 37 in H and 37 in V.
+The default vertical search needs 31 in V. The vertical cutoff is an
+operator preference for finding useful records. These counts measure
+coverage under the applicable estimator and evidence.
+
+Preserve the first 1,000 stored raw intensity samples per verified
+position–intensity pair. Together with the original position and mode
+evidence, this permits repeating the same fit grid and varying the
+per-window intensity threshold for one shot. The original mask can
+reproduce decisions at the recorded threshold. The common 512-turn
+admission gate establishes evidence only for windows wholly within it.
+
+Compare archive replay against the December 2 07:36:25 UTC shot. Its
+reference has H 14/37, V 16/37, and 21 uncovered windows per plane.
+The 20:05:13 UTC paired-intensity reference has H 36/37 and V 17/37
+despite late vertical beam evidence. A vertical quality rejection
+has a different interpretation from unknown coverage. Always report
+the reference method and evidence with a historical match.
+
+See [DD-028](DESIGN_DECISIONS.md#dd-028--index-early-tune-from-receipt-verified-delivery-ring-archives)
+for the archive retention and private refit choices.

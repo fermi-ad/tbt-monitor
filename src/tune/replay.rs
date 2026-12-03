@@ -1,6 +1,7 @@
 //! Position-only analysis of immutable captures verified by the Spark offloader.
 
 mod exact_pairs;
+pub mod historical;
 pub mod seed;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -21,7 +22,7 @@ use crate::archive::storage::{ArchiveRecord, Catalog, early_intensity_evidence, 
 
 use super::{
     AcceptedSpec, EnsembleMode, MeasurementSpec, SourceProvenance, SpillInput, TraceInput,
-    TuneResult, analysis, injection, redis_io::now_ms,
+    TuneResult, analysis, archived, injection, redis_io::now_ms,
 };
 
 const ANALYSIS_VERSION: &str = "paper-best-n-v1";
@@ -198,6 +199,19 @@ struct WorkerJob {
     recorded_sources: Option<Vec<SourceProvenance>>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct HistoricalWorkerJob {
+    reference: archived::Record,
+    threshold: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerRequest {
+    Historical(HistoricalWorkerJob),
+    Position(WorkerJob),
+}
+
 #[derive(Serialize)]
 struct ReplayProvenance {
     id: String,
@@ -283,16 +297,7 @@ impl ReplayQueue {
                 (id, Some(recorded))
             }
         };
-        let target_ms = archive_time(&id)?;
-        let (archive, raw_receipt) = Catalog::open_readonly(&self.options.catalog_dir)?
-            .verified_archive(&id)?
-            .context("verified archive is unavailable in the catalog")?;
-        ensure!(
-            archive.target_ms == target_ms && raw_receipt.len() <= MAX_RECEIPT_BYTES,
-            "invalid archive catalog metadata"
-        );
-        let receipt: Receipt = serde_json::from_str(&raw_receipt)?;
-        receipt.validate(&archive)?;
+        let (archive, receipt) = self.verified_archive(&id)?;
         let mut settings = self.settings(recorded)?;
         if let Some(draft) = draft {
             settings.spec = draft;
@@ -308,7 +313,73 @@ impl ReplayQueue {
             });
         }
         let key = job_key(&archive, &settings, recorded_sources.as_deref())?;
+        self.enqueue(key, receipt.clone(), |generation| WorkerJob {
+            archive,
+            manifest_sha256: receipt.manifest_sha256,
+            settings,
+            generation,
+            recorded_sources,
+        })
+    }
 
+    fn verified_archive(&self, id: &str) -> Result<(ArchiveRecord, Receipt)> {
+        let target_ms = archive_time(id)?;
+        let (archive, raw_receipt) = Catalog::open_readonly(&self.options.catalog_dir)?
+            .verified_archive(id)?
+            .context("verified archive is unavailable in the catalog")?;
+        ensure!(
+            archive.target_ms == target_ms && raw_receipt.len() <= MAX_RECEIPT_BYTES,
+            "invalid archive catalog metadata"
+        );
+        let receipt: Receipt = serde_json::from_str(&raw_receipt)?;
+        receipt.validate(&archive)?;
+        Ok((archive, receipt))
+    }
+
+    pub fn request_historical(
+        &self,
+        reference: archived::Stored,
+        threshold: f64,
+    ) -> Result<ReplayStatus> {
+        ensure!(
+            threshold.is_finite() && threshold >= 0.0,
+            "beam threshold must be finite and nonnegative"
+        );
+        let record = reference.record;
+        ensure!(
+            record.refit_available,
+            "verified numeric intensity is unavailable"
+        );
+        let (archive, receipt) = self.verified_archive(&record.id)?;
+        ensure!(
+            archive.sha256 == record.archive_sha256
+                && receipt.manifest_sha256 == record.manifest_sha256,
+            "archive receipt differs from the historical reference"
+        );
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                "historical_early_tune",
+                reference.entry.revision,
+                threshold,
+                software_version(),
+            ),
+        )?;
+        self.enqueue(format!("{:x}", hash.finalize()), receipt, |_| {
+            HistoricalWorkerJob {
+                reference: record,
+                threshold,
+            }
+        })
+    }
+
+    fn enqueue<T: Serialize + Send + std::panic::RefUnwindSafe + 'static>(
+        &self,
+        key: String,
+        receipt: Receipt,
+        job: impl FnOnce(u64) -> T,
+    ) -> Result<ReplayStatus> {
         let mut state = self.state.lock().expect("replay state lock");
         if let Some(index) = state
             .cache
@@ -330,13 +401,7 @@ impl ReplayQueue {
         state.generation += 1;
         let generation = state.generation;
         let token = format!("{}-{:x}-{:x}", key, now_ms(), generation);
-        let job = WorkerJob {
-            archive,
-            manifest_sha256: receipt.manifest_sha256.clone(),
-            settings,
-            generation,
-            recorded_sources,
-        };
+        let job = job(generation);
         state.running = Some(Running {
             key,
             token: token.clone(),
@@ -503,7 +568,7 @@ fn read_json<T: serde::de::DeserializeOwned>(
 fn process_job(
     options: &ReplayOptions,
     receipt: &Receipt,
-    job: &WorkerJob,
+    job: &impl Serialize,
     deadline: Instant,
 ) -> Result<Arc<str>> {
     let work = tempfile::Builder::new()
@@ -721,9 +786,9 @@ fn receive_archive(source: impl Read, expected: &Receipt, destination: &Path) ->
 
 /// Run the CPU-bound part in a subprocess so the supervisor can terminate it.
 pub fn run_worker(job_path: &Path) -> Result<()> {
-    let job: WorkerJob = read_json(File::open(job_path)?, 1024 * 1024, "replay job")?;
+    let job: WorkerRequest = read_json(File::open(job_path)?, 1024 * 1024, "replay job")?;
     let work = job_path.parent().context("replay job has no directory")?;
-    let output = analyze_archive(&work.join("capture.tar.zst"), work, job)?;
+    let archive = work.join("capture.tar.zst");
     let destination = File::options()
         .write(true)
         .create_new(true)
@@ -732,7 +797,16 @@ pub fn run_worker(job_path: &Path) -> Result<()> {
         output: destination,
         remaining: MAX_RESULT_BYTES,
     });
-    serde_json::to_writer(&mut writer, &output).context("encode bounded replay result")?;
+    match job {
+        WorkerRequest::Position(job) => {
+            serde_json::to_writer(&mut writer, &analyze_archive(&archive, work, job)?)
+        }
+        WorkerRequest::Historical(job) => {
+            let result = historical::refit_archive(&archive, &job.reference, job.threshold)?;
+            serde_json::to_writer(&mut writer, &result.plot())
+        }
+    }
+    .context("encode bounded replay result")?;
     writer.flush()?;
     Ok(())
 }

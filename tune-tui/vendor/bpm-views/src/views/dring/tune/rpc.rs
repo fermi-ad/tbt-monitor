@@ -1,6 +1,6 @@
 //! The read-only capture/replay RPC wire contract. No shared SPEC puts.
 use epics_client::data::{PvData, Scalar, ScalarType};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const LIST: &str = "DR:TUNE_CAPTURE_LIST_RPC";
@@ -18,7 +18,7 @@ pub struct Entry {
     pub accepted_v: Option<bool>,
     pub capture_status: Option<String>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor {
     pub source_time_ms: u64,
     pub id: String,
@@ -26,7 +26,6 @@ pub struct Cursor {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Meta {
-    pub version: u32,
     pub status: String,
     pub message: String,
     pub entries: Vec<Entry>,
@@ -50,13 +49,24 @@ fn text<'a>(value: &'a PvData, field: &str) -> Result<&'a str, String> {
     }
 }
 pub fn reply(value: &PvData) -> Result<(Meta, &str), String> {
-    let meta: Meta = serde_json::from_str(text(value, "meta_json")?)
+    typed_reply(value)
+}
+
+pub(super) fn typed_reply<T: DeserializeOwned>(value: &PvData) -> Result<(T, &str), String> {
+    #[derive(Deserialize)]
+    struct Envelope<T> {
+        #[serde(default)]
+        version: u32,
+        #[serde(flatten)]
+        fields: T,
+    }
+    let meta: Envelope<T> = serde_json::from_str(text(value, "meta_json")?)
         .map_err(|e| format!("Invalid capture metadata: {e}"))?;
     if meta.version != 1 {
         return Err(format!("Unsupported capture RPC version {}", meta.version));
     }
     let raw = text(value, "result_json").unwrap_or("");
-    Ok((meta, raw))
+    Ok((meta.fields, raw))
 }
 #[cfg(test)]
 mod tests {

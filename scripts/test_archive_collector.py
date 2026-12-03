@@ -236,6 +236,9 @@ class CollectorPipeline(unittest.TestCase):
         manifest = json.loads((Path(result["bundle_dir"]) / "manifest.json").read_text())
         self.assertTrue(manifest["beam_evidence"]["passed"])
         self.assertFalse(manifest["synthetic"])
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertNotIn("intensity_prefixes", manifest)
+        self.assertFalse((Path(result["bundle_dir"]) / "intensity_prefixes").exists())
         self.assertEqual(len(manifest["streams"]), 120)
         self.assertTrue(all(":POSITION_RAW_R" in row["stream_key"] for row in manifest["streams"]))
         early = manifest["early_intensity_evidence"]
@@ -267,6 +270,74 @@ class CollectorPipeline(unittest.TestCase):
                                       input=json.dumps(header).encode() + b"\n" + archive.read_bytes(), capture_output=True)
             self.assertEqual(received.returncode, 0, received.stderr.decode() + received.stdout.decode())
             self.assertEqual(hashlib.sha256((remote / row["relative_path"]).read_bytes()).hexdigest(), row["sha256"])
+
+    def test_exact_numeric_prefix_preserves_position_and_mask_evidence(self):
+        self.policy["intensity_prefix_turns"] = 1000
+        self.policy["gate"]["max_turns"] = 512
+        measured = array.array("f", (300 + i / 64 for i in range(1024)))
+        measured[700] = 200.0
+        invalid = array.array("f", measured)
+        invalid[900] = math.nan
+        target = int(time.time() * 1000) - 30000
+        self.inject(target, omitted=("VP102",), intensity_by_source={
+            "HP101": measured.tobytes(), "HP103": invalid.tobytes(),
+        })
+        self.start()
+        self.wait(lambda: len(self.rows("archives")) == 1)
+        archive = self.archive()
+        report = json.loads(subprocess.check_output([str(BINARY), "verify", "--archive", str(archive)]))
+        self.assertEqual(report["captured_streams"], 119)
+        self.assertEqual(report["capture_status"], "Partial")
+        result = json.loads(subprocess.check_output([str(BINARY), "export", "--archive", str(archive),
+                                                     "--out-dir", str(self.root / "export")]))
+        bundle = Path(result["bundle_dir"])
+        manifest = json.loads((bundle / "manifest.json").read_text())
+        positions = {row["source_id"]: row for row in manifest["streams"]}
+        prefixes = {row["source_id"]: row for row in manifest["intensity_prefixes"]}
+        partners = {row["source_id"]: row for row in manifest["source_provenance"]}
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["intensity_prefix_turns"], 1000)
+        self.assertEqual(len(prefixes), 120)
+        self.assertEqual(prefixes["VP102"]["status"], "missing")
+        self.assertEqual(prefixes["HP103"]["status"], "invalid")
+        self.assertNotIn("payload_file", prefixes["HP103"])
+        self.assertEqual(manifest["early_intensity_evidence"]["sources"]["HP103"]["turn_count"], 1000)
+        row = prefixes["HP101"]
+        self.assertEqual(row["status"], "retained")
+        self.assertEqual(row["position_stream_id"], positions["HP101"]["stream_id"])
+        self.assertEqual(row["intensity_stream_id"], partners["HP101"]["stream_id"])
+        self.assertEqual(row["source_checksum_sha256"], hashlib.sha256(measured.tobytes()).hexdigest())
+        self.assertEqual((row["sample_start"], row["sample_end_exclusive"], row["payload_bytes"]), (0, 1000, 4000))
+        self.assertEqual((bundle / row["payload_file"]).read_bytes(), measured[:1000].tobytes())
+        position = (bundle / positions["HP101"]["payload_file"]).read_bytes()
+        self.assertEqual(position, array.array("f", (math.sin(2 * math.pi * .663 * i) for i in range(1024))).tobytes())
+        self.assertEqual(report["raw_payload_bytes"], 119 * 4096 + 118 * 4000)
+        if shutil.which("zstd"):
+            record = self.rows("archives")[0]
+            header = {key: record[key] for key in ("event_id", "relative_path", "sha256", "bytes")}
+            header["op"] = "put"
+            remote = self.root / "remote"
+            receipt = subprocess.run([sys.executable, str(REPO / "scripts/archive_transfer.py"), "receive",
+                                      "--root", str(remote), "--reserve-bytes", "0", "--reserve-fraction", "0"],
+                                     input=json.dumps(header).encode() + b"\n" + archive.read_bytes(),
+                                     capture_output=True, check=True)
+            self.assertEqual(json.loads(receipt.stdout)["receipt"]["captured_streams"], 119)
+
+    def test_short_numeric_prefix_is_stored_at_the_original_length(self):
+        self.policy["intensity_prefix_turns"] = 1000
+        self.inject(int(time.time() * 1000) - 30000, samples=731)
+        self.start()
+        self.wait(lambda: len(self.rows("archives")) == 1)
+        result = json.loads(subprocess.check_output([str(BINARY), "export", "--archive", str(self.archive()),
+                                                     "--out-dir", str(self.root / "export")]))
+        bundle = Path(result["bundle_dir"])
+        manifest = json.loads((bundle / "manifest.json").read_text())
+        self.assertEqual(manifest["capture_diagnostics"]["status"], "Complete")
+        self.assertTrue(all(row["status"] == "short" for row in manifest["intensity_prefixes"]))
+        for row in manifest["intensity_prefixes"]:
+            self.assertEqual((row["sample_start"], row["sample_end_exclusive"], row["sample_count"]), (0, 731, 731))
+            self.assertEqual(row["checksum_sha256"], row["source_checksum_sha256"])
+            self.assertEqual((bundle / row["payload_file"]).read_bytes(), array.array("f", [1000.0] * 731).tobytes())
 
     def test_confirmed_beam_partial_capture(self):
         self.inject(int(time.time() * 1000) - 30000, omitted=("HP101",), mismatched=("VP102",))

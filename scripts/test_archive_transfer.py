@@ -39,8 +39,8 @@ def fixture_manifest(partial=False):
     for house in range(1, 7):
         for node in range(5):
             board = house * 10 + node
-            for channel, plane in enumerate(("H", "H", "V", "V")):
-                key = f"{{BPM}}:{plane}P{1000 + board * 4 + channel}:POSITION_RAW_R"
+            for plane in ("H", "H", "V", "V"):
+                key = f"{{BPM}}:{plane}P{101 + number}:POSITION_RAW_R"
                 entry = dict(device_label=f"digit{board}", bpm_ip=f"10.200.22.{board}", stream_key=key, plane=plane,
                              source_id=key.split(":")[-2], digitizer=f"digit{board}", house=f"house{house}")
                 inventory.append(entry)
@@ -62,6 +62,63 @@ def fixture_manifest(partial=False):
                 "stream_inventory": inventory, "streams": streams, "synthetic": False,
                 "beam_evidence": evidence,
                 "capture_diagnostics": {"status": "Partial" if partial else "Complete"}}
+    return manifest, payloads
+
+
+def fixture_intensity_manifest(partial=False):
+    manifest, payloads = fixture_manifest(partial)
+    for row in manifest["stream_inventory"] + manifest["streams"]:
+        row["source_endpoint"] = f"redis://{row['bpm_ip']}:6379/0"
+    masks, partners, prefixes = {}, [], []
+    for index, position in enumerate(manifest["streams"]):
+        source_id, stream_id = position["source_id"], position["stream_id"]
+        samples = 1200 if index in (0, 2) else 731
+        turns = min(samples, 1000)
+        if samples != position["sample_count"]:
+            payload = payloads[position["payload_file"]].ljust(samples * 4, b"\0")
+            position.update(sample_count=samples, payload_bytes=len(payload),
+                            checksum_sha256=hashlib.sha256(payload).hexdigest())
+            payloads[position["payload_file"]] = payload
+        values = [500.0 + index] * samples
+        values[512] = 200.0
+        if index == 2:
+            values[900] = float("nan")
+        data = struct.pack(f"<{samples}f", *values)
+        digest = hashlib.sha256(data).hexdigest()
+        intensity_key = f"{{BPM}}:{source_id}:INTENSITY_RAW_R"
+        partners.append(dict(source_id=source_id, stream_key=intensity_key, position_stream_id=stream_id,
+                             stream_id=stream_id, source_endpoint=position["source_endpoint"],
+                             digitizer=position["digitizer"], checksum_sha256=digest, beam_threshold=200.0,
+                             paired_by_exact_id=True, qualified_for_gate=True, sample_count=samples,
+                             payload_bytes=len(data), qualified_prefix_samples=512))
+        above = bytearray((turns + 7) // 8)
+        for turn, value in enumerate(values[:turns]):
+            if value > 200.0:
+                above[turn // 8] |= 1 << (turn % 8)
+        masks[source_id] = dict(stream_id=stream_id, threshold=200.0, turn_count=turns,
+                                above_threshold_hex=above.hex())
+        if index == 2:
+            nonfinite = bytearray(len(above))
+            nonfinite[900 // 8] |= 1 << (900 % 8)
+            masks[source_id]["nonfinite_hex"] = nonfinite.hex()
+            prefixes.append(dict(source_id=source_id, status="invalid", reason="nonfinite_intensity_in_archive_prefix"))
+            continue
+        prefix_bytes = data[:turns * 4]
+        path = f"intensity_prefixes/stream_{index:03}.bin"
+        payloads[path] = prefix_bytes
+        row = dict(source_id=source_id, status="retained", position_stream_id=stream_id, intensity_stream_id=stream_id,
+                   stream_key=intensity_key, beam_threshold=200.0, sample_start=0, sample_end_exclusive=turns,
+                   sample_count=turns, payload_bytes=len(prefix_bytes), payload_file=path,
+                   checksum_sha256=hashlib.sha256(prefix_bytes).hexdigest(), source_checksum_sha256=digest)
+        if turns < 1000:
+            row.update(status="short", reason="fewer_than_requested_samples")
+        prefixes.append(row)
+    if partial:
+        prefixes.append(dict(source_id=manifest["stream_inventory"][-1]["source_id"], status="missing",
+                             reason="position_not_in_event_bucket"))
+    manifest.update(schema_version=2, intensity_prefix_turns=1000, intensity_prefixes=prefixes,
+                    early_intensity_evidence=dict(version="raw-intensity-threshold-mask-v1", sources=masks),
+                    source_provenance=partners)
     return manifest, payloads
 
 
@@ -139,6 +196,44 @@ class ArchiveTests(unittest.TestCase):
         result = self.receive(header_for(data), data)
         self.assertEqual(result["receipt"]["captured_streams"], 119)
         self.assertEqual(result["receipt"]["capture_status"], "Partial")
+
+    def test_numeric_prefixes_round_trip_keep_position_receipt_counts(self):
+        data = compressed_fixture(*fixture_intensity_manifest(partial=True))
+        header = header_for(data)
+        first = self.receive(header, data)["receipt"]
+        self.assertEqual(first["captured_streams"], 119)
+        self.assertEqual(first["capture_status"], "Partial")
+        self.assertEqual(self.receive({**header, "op": "status"})["receipt"], first)
+        self.assertEqual((self.receiver / header["relative_path"]).read_bytes(), data)
+
+    def test_rejects_numeric_prefix_metadata_and_payload_mismatches(self):
+        manifest, payloads = fixture_intensity_manifest()
+        path = manifest["intensity_prefixes"][0]["payload_file"]
+        for field, value in (
+            ("intensity_stream_id", f"{TARGET}-2"), ("source_checksum_sha256", "0" * 64),
+            ("sample_start", 1), ("sample_count", 512), ("sample_end_exclusive", 999),
+            ("payload_bytes", 3996), ("beam_threshold", 199), ("status", "short"),
+            ("payload_file", manifest["streams"][0]["payload_file"]),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(manifest)
+                changed["intensity_prefixes"][0][field] = value
+                self.assert_rejected(compressed_fixture(changed, payloads))
+        changed = copy.deepcopy(manifest)
+        changed["schema_version"] = 1
+        self.assert_rejected(compressed_fixture(changed, payloads))
+        changed = copy.deepcopy(manifest)
+        changed["intensity_prefixes"].pop()
+        self.assert_rejected(compressed_fixture(changed, payloads))
+        self.assert_rejected(compressed_fixture(manifest, {name: data for name, data in payloads.items() if name != path}))
+        broken = bytes([payloads[path][0] ^ 1]) + payloads[path][1:]
+        self.assert_rejected(compressed_fixture(manifest, {**payloads, path: broken}))
+        for value in (1.0, float("nan")):
+            with self.subTest(value=value):
+                changed = copy.deepcopy(manifest)
+                broken = struct.pack("<f", value) + payloads[path][4:]
+                changed["intensity_prefixes"][0]["checksum_sha256"] = hashlib.sha256(broken).hexdigest()
+                self.assert_rejected(compressed_fixture(changed, {**payloads, path: broken}))
 
     def test_rejects_false_beam_or_synthetic(self):
         for field in ("beam", "synthetic"):
@@ -361,14 +456,16 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(result["receipt"]["verified"])
         self.assertFalse(stale.exists())
 
-    def prepare_catalog(self):
+    def prepare_catalog(self, data=None):
+        if data is None:
+            data = self.good
         state, spool = self.root / "state", self.root / "spool"
         state.mkdir()
         spool.mkdir()
-        header = header_for(self.good)
+        header = header_for(data)
         path = spool / header["relative_path"]
         path.parent.mkdir(parents=True)
-        path.write_bytes(self.good)
+        path.write_bytes(data)
         connection = sqlite3.connect(state / "catalog.sqlite")
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
@@ -413,6 +510,29 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(connection.execute("SELECT transfer_state FROM archives").fetchone()[0], "pending")
         transfer.ship_one(args, connection, self.transport)
         self.assertFalse(path.exists())
+
+    def test_numeric_archive_recovers_lost_receipt_over_streaming_protocol(self):
+        data = compressed_fixture(*fixture_intensity_manifest())
+        args, connection, path = self.prepare_catalog(data)
+        command = [sys.executable, str(HERE / "archive_transfer.py"), "receive", "--root", str(self.receiver),
+                   "--reserve-bytes", "0", "--reserve-fraction", "0", "--zstd", ZSTD]
+
+        def lose_first_acknowledgement(args, header, payload=None):
+            result = transfer.ssh_request(args, header, payload)
+            if header["op"] == "put":
+                raise OSError("lost reply after verified upload")
+            return result
+
+        with mock.patch.object(transfer, "ssh_arguments", return_value=command):
+            with self.assertRaises(OSError):
+                transfer.ship_one(args, connection, lose_first_acknowledgement)
+            self.assertTrue(path.exists())
+            self.assertEqual(connection.execute("SELECT transfer_state FROM archives").fetchone()[0], "pending")
+            transfer.ship_one(args, connection)
+        self.assertFalse(path.exists())
+        receipt = json.loads(connection.execute("SELECT receipt_json FROM archives").fetchone()[0])
+        self.assertEqual(receipt["captured_streams"], 120)
+        self.assertEqual((self.receiver / header_for(data)["relative_path"]).read_bytes(), data)
 
     def test_recovers_receipt_commit_before_local_unlink(self):
         args, connection, path = self.prepare_catalog()

@@ -6,13 +6,19 @@ source cursors after a restart, and saves both complete events and explicitly
 labeled partial events. It never writes to the acquisition Redis services or
 changes digitizer settings.
 
-Each accepted event keeps the original position buffers. Raw intensity is read
-temporarily to qualify beam presence and is not included in the archive. The
-manifest retains the gate version, supporting channels and turn window,
-thresholds, matched intensity stream IDs and hashes, test-mode provenance, and
-missing-source reasons. New archives also record a compact threshold mask for
-the first 1,000 stored turns of each captured BPM, or the full waveform when
-shorter. The position payload files still contain the original samples.
+Each accepted event keeps the original position buffers. The collector reads
+raw intensity to qualify beam presence. The manifest retains the gate version,
+supporting channels and turn window, thresholds, matched intensity stream IDs
+and hashes, test-mode provenance, and missing-source reasons.
+
+The `intensity_prefix_turns` policy defaults to `0`. Set it to `1000` to write
+schema 2 with separate `intensity_prefixes/*.bin` members. For a verified
+pair the member contains the original little-endian float32 bytes for up
+to 1,000 samples. The descriptor binds it to its position and intensity Redis
+IDs, capture-time threshold, original intensity SHA-256 and retained member
+SHA-256. Zero-based, end-exclusive bounds in the manifest correspond to
+one-based stored turns in the viewer. The inventory labels short, missing, and
+invalid evidence. Both archive formats can carry the compact threshold mask.
 
 ## Beam and quality decisions
 
@@ -208,8 +214,9 @@ tbt-collector export --archive /path/to/spill_<target_ms>.tar.zst \
   --out-dir /path/to/study-input
 ```
 
-The exported bundle uses the existing captured-spill manifest and raw `.bin`
-payload format for offline study tools. If an archive has already moved to
+The exported bundle uses the captured-spill manifest and raw `.bin`
+payload format. Its `streams` inventory describes position. Schema 2 keeps
+numeric intensity in its separate prefix inventory and directory. If an archive has already moved to
 Spark, use its catalog `remote_path` or verification receipt to select and
 transfer that single packaged archive to the analysis host. Preserve its
 recorded checksum and source acquisition time.
@@ -220,6 +227,27 @@ At 30,000 samples on all 120 streams, position payloads are approximately
 14.4 MB per event: 83 GB/day at 15-second cadence or 249 GB/day at five-second
 cadence before compression, when every event qualifies. Actual storage grows
 only for accepted beam events. Noise-like float32 traces compress only modestly.
+The numeric prefixes add at most 480,000 raw bytes per accepted event.
+At maximum coverage their 120 members take 552,960 bytes with tar headers
+and padding, plus the manifest change, before compression.
+
+## Enabling numeric intensity
+
+Qualify both formats in an isolated root. At the observed acquisition cadence,
+compare collector peak RSS and commit times, compressed size, pending spool
+bytes and age, and receiver verify time. Confirm that catch-up and offload
+keep pace, with no new cursor gaps or reserve alarms.
+
+After rollout approval, install schema-2 readers on Spark and in the local
+offload/replay paths first. Bring up the compatible collector with
+`intensity_prefix_turns: 0`, then enable `1000` on the collector only. Check
+the first verified receipt from Spark, including actual position byte counts
+and the prefix inventory, before widening the pilot.
+
+To roll back numeric writes, return the collector's setting to `0` on the
+compatible version. Keep the compatible readers for existing schema-2
+spool files and archives. Carry forward the catalog, durable cursors,
+and receipts.
 
 The collector reserves the greater of 20 GiB or 10% of its filesystem; the
 Spark receiver reserves the greater of 100 GiB or 10%. Local spool files are

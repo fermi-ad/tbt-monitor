@@ -76,9 +76,9 @@ struct Checkpoint {
     profile: String,
 }
 
-struct Item {
-    record: ArchiveRecord,
-    receipt: Receipt,
+pub(super) struct Item {
+    pub(super) record: ArchiveRecord,
+    pub(super) receipt: Receipt,
     path: Option<PathBuf>,
 }
 
@@ -123,36 +123,10 @@ fn local_items(paths: &[PathBuf], limit: usize) -> Result<Vec<Item>> {
         paths.len() <= CAPACITY,
         "at most 200 local archives per pass"
     );
-    let mut items = Vec::new();
-    for path in paths {
-        let receipt_path = path.with_extension("zst.receipt.json");
-        let file = File::open(&receipt_path)
-            .with_context(|| format!("open {}", receipt_path.display()))?;
-        let receipt: Receipt = read_json(file, MAX_RECEIPT_BYTES, "archive receipt")?;
-        let target_ms = archive_time(&receipt.event_id)?;
-        ensure!(
-            target_ms == receipt.target_ms
-                && path.file_name().and_then(|s| s.to_str())
-                    == Some(&format!("{}.tar.zst", receipt.event_id)),
-            "archive filename or time disagrees with receipt"
-        );
-        let record = ArchiveRecord {
-            event_id: receipt.event_id.clone(),
-            target_ms,
-            relative_path: receipt.relative_path.clone(),
-            bytes: receipt.bytes,
-            sha256: receipt.sha256.clone(),
-            capture_status: receipt.capture_status.clone(),
-            transfer_state: "verified".into(),
-            remote_path: Some(receipt.remote_path.clone()),
-        };
-        receipt.validate(&record)?;
-        items.push(Item {
-            record,
-            receipt,
-            path: Some(path.clone()),
-        });
-    }
+    let mut items = paths
+        .iter()
+        .map(|path| local_item(path))
+        .collect::<Result<Vec<_>>>()?;
     items.sort_by_key(|item| std::cmp::Reverse(item.record.target_ms));
     ensure!(
         items
@@ -164,9 +138,67 @@ fn local_items(paths: &[PathBuf], limit: usize) -> Result<Vec<Item>> {
     Ok(items)
 }
 
+pub(super) fn local_item(path: &Path) -> Result<Item> {
+    let receipt_path = path.with_extension("zst.receipt.json");
+    let file =
+        File::open(&receipt_path).with_context(|| format!("open {}", receipt_path.display()))?;
+    let receipt: Receipt = read_json(file, MAX_RECEIPT_BYTES, "archive receipt")?;
+    let target_ms = archive_time(&receipt.event_id)?;
+    ensure!(
+        target_ms == receipt.target_ms
+            && path.file_name().and_then(|s| s.to_str())
+                == Some(&format!("{}.tar.zst", receipt.event_id)),
+        "archive filename or time disagrees with receipt"
+    );
+    let record = ArchiveRecord {
+        event_id: receipt.event_id.clone(),
+        target_ms,
+        relative_path: receipt.relative_path.clone(),
+        bytes: receipt.bytes,
+        sha256: receipt.sha256.clone(),
+        capture_status: receipt.capture_status.clone(),
+        transfer_state: "verified".into(),
+        remote_path: Some(receipt.remote_path.clone()),
+    };
+    receipt.validate(&record)?;
+    Ok(Item {
+        record,
+        receipt,
+        path: Some(path.to_owned()),
+    })
+}
+
+pub(super) struct VerifiedPrefixes {
+    pub(super) manifest: Value,
+    pub(super) samples: BTreeMap<String, Vec<u8>>,
+}
+
+pub(super) fn verified_prefixes(
+    path: &Path,
+    target_ms: u64,
+    sha256: &str,
+    manifest_sha256: &str,
+    receipt: Option<&Receipt>,
+) -> Result<VerifiedPrefixes> {
+    let (mut proof, samples) = verify_archive_prefixes(path, MAX_ORBIT_TURN)?;
+    ensure!(
+        proof["sha256"] == sha256
+            && proof["manifest_sha256"] == manifest_sha256
+            && proof["target_ms"] == target_ms
+            && receipt.is_none_or(|r| {
+                proof["bytes"] == r.bytes && proof["capture_status"] == r.capture_status
+            }),
+        "archive bytes disagree with verified receipt"
+    );
+    Ok(VerifiedPrefixes {
+        manifest: proof["manifest"].take(),
+        samples,
+    })
+}
+
 /// Reverify the original collector's mode histories. A missing legacy proof
 /// cannot establish an injection for this display.
-fn checked_modes(manifest: &PositionManifest) -> Result<InjectionModes> {
+pub(super) fn checked_modes(manifest: &PositionManifest) -> Result<InjectionModes> {
     ensure!(
         manifest.mode_evidence["qualified"] == true,
         "archive mode is unqualified"
@@ -212,14 +244,14 @@ fn checked_modes(manifest: &PositionManifest) -> Result<InjectionModes> {
     Ok(modes)
 }
 
-enum ArchiveIntensity {
+pub(super) enum ArchiveIntensity {
     Gate,
     Paired(EarlyIntensityEvidence),
     Partial(EarlyIntensityEvidence),
 }
 
 impl ArchiveIntensity {
-    fn recovered(recovery: super::exact_pairs::Recovery) -> (Self, bool) {
+    pub(super) fn recovered(recovery: super::exact_pairs::Recovery) -> (Self, bool) {
         // Persist independently verified sources even if another board needs
         // a retry. A later scan may run after those Redis entries expire.
         let method = match (recovery.evidence, recovery.complete) {
@@ -230,7 +262,7 @@ impl ArchiveIntensity {
         (method, recovery.retry)
     }
 
-    fn source(&self, id: &str, entry: &str) -> Option<&SourceIntensitySupport> {
+    pub(super) fn source(&self, id: &str, entry: &str) -> Option<&SourceIntensitySupport> {
         match self {
             Self::Paired(p) | Self::Partial(p) => p.recorded_source(id, entry),
             Self::Gate => None,
@@ -263,16 +295,16 @@ fn build_shot(
     calibration: &OrbitCalibration,
     recover_exact_intensity: bool,
 ) -> Result<SeededShot> {
-    let (mut proof, mut prefixes) = verify_archive_prefixes(path, MAX_ORBIT_TURN)?;
-    ensure!(
-        proof["bytes"] == item.receipt.bytes
-            && proof["sha256"] == item.receipt.sha256
-            && proof["manifest_sha256"] == item.receipt.manifest_sha256
-            && proof["target_ms"] == item.record.target_ms
-            && proof["capture_status"] == item.record.capture_status,
-        "archive bytes disagree with verified receipt"
-    );
-    let manifest_value = proof["manifest"].take();
+    let VerifiedPrefixes {
+        manifest: manifest_value,
+        samples: mut prefixes,
+    } = verified_prefixes(
+        path,
+        item.record.target_ms,
+        &item.receipt.sha256,
+        &item.receipt.manifest_sha256,
+        Some(&item.receipt),
+    )?;
     let manifest = PositionManifest::deserialize(&manifest_value)?;
     let paired = early_intensity_evidence(&manifest_value)?;
     let mode_evidence = if paired.is_some() {

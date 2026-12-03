@@ -11,6 +11,7 @@ use tonic::{Request, Response, Status, transport::Server};
 
 use super::{
     MeasurementSpec, TuneResult,
+    archived::{self, Filter},
     history::{self, Cursor, GetError},
     replay::{ReplayOptions, ReplayQueue, ReplaySource, ReplayStatus},
 };
@@ -35,6 +36,7 @@ enum CaptureKind {
     Saved,
     Archive,
     RecentInjections,
+    ArchivedTune,
 }
 
 #[derive(Deserialize)]
@@ -46,12 +48,16 @@ struct ListRequest {
     #[serde(default)]
     orbit: super::recent::OrbitSlice,
     known_revision: Option<String>,
+    filter: Option<Filter>,
+    vertical_minimum: Option<usize>,
 }
 
 #[derive(Deserialize)]
 struct GetRequest {
+    kind: Option<CaptureKind>,
     id: String,
-    generation: u64,
+    generation: Option<u64>,
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +66,8 @@ struct ReplayRequest {
     id: String,
     generation: Option<u64>,
     spec: Option<MeasurementSpec>,
+    revision: Option<String>,
+    threshold: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +78,7 @@ struct ReplayGetRequest {
 #[derive(Clone)]
 struct HistoryQuery {
     state_dir: PathBuf,
+    archived_index: Option<PathBuf>,
     replay: Option<Arc<ReplayQueue>>,
     io_slots: Arc<Semaphore>,
 }
@@ -197,11 +206,44 @@ impl Query for HistoryQuery {
         if !(1..=PAGE_SIZE).contains(&limit) {
             return Err(Status::invalid_argument("Page size must be 1 through 50"));
         }
+        if matches!(query.kind, CaptureKind::ArchivedTune) {
+            let Some(index) = self.archived_index.clone() else {
+                return status("unavailable", "Archived fits are not configured");
+            };
+            let minimum = query.vertical_minimum.unwrap_or(31);
+            if !(1..=archived::FIT_COUNT).contains(&minimum) {
+                return status("invalid", "Vertical minimum must be 1 through 37");
+            }
+            return self
+                .io(move || {
+                    match archived::list(
+                        &index,
+                        query.filter.unwrap_or(Filter::Both),
+                        minimum,
+                        query.before.as_ref(),
+                        query.before_ms,
+                        limit,
+                    ) {
+                        Ok(page) => reply(
+                            json!({
+                                "status": "ok", "entries": page.entries, "next": page.next,
+                                "progress": page.progress, "matches": page.matches,
+                            }),
+                            String::new(),
+                        ),
+                        Err(error) => {
+                            eprintln!("Archived tune list: {error:#}");
+                            status("unavailable", "Archived fit index could not be read")
+                        }
+                    }
+                })
+                .await;
+        }
         let state_dir = self.state_dir.clone();
         let replay = self.replay.clone();
         self.io(move || {
             let page = match query.kind {
-                CaptureKind::RecentInjections => unreachable!(),
+                CaptureKind::RecentInjections | CaptureKind::ArchivedTune => unreachable!(),
                 CaptureKind::Saved => history::list(
                     &state_dir, query.before.as_ref(), limit, query.before_ms,
                 ).map(|page| json!({"status": "ok", "entries": page.captures, "next": page.next_cursor})),
@@ -228,10 +270,42 @@ impl Query for HistoryQuery {
 
     async fn tune_capture_get(&self, rpc: Request<QueryRequest>) -> Reply {
         let query: GetRequest = request(rpc)?;
+        if matches!(query.kind, Some(CaptureKind::ArchivedTune)) {
+            let Some(index) = self.archived_index.clone() else {
+                return status("unavailable", "Archived fits are not configured");
+            };
+            let Some(revision) = query.revision else {
+                return status("invalid", "Historical result revision is required");
+            };
+            return self
+                .io(
+                    move || match archived::get(&index, &query.id, Some(&revision)) {
+                        Ok(Some(stored)) => {
+                            let mut metadata =
+                                serde_json::to_value(&stored.entry).map_err(|_| {
+                                    Status::internal("Could not encode historical metadata")
+                                })?;
+                            metadata["status"] = json!("ok");
+                            reply(metadata, stored.record.plot().to_string())
+                        }
+                        Ok(None) => status("expired", "Archived result changed or is unavailable"),
+                        Err(error) => {
+                            eprintln!("Archived tune read: {error:#}");
+                            status("unavailable", "Archived result could not be read")
+                        }
+                    },
+                )
+                .await;
+        }
+        let Some(generation) = query.generation else {
+            return Err(Status::invalid_argument(
+                "Saved capture generation is required",
+            ));
+        };
         let state_dir = self.state_dir.clone();
         let replay = self.replay.clone();
         self.io(move || {
-            let saved = match history::get(&state_dir, &query.id, query.generation) {
+            let saved = match history::get(&state_dir, &query.id, generation) {
                 Ok(saved) => saved,
                 Err(error) => return read_error(error),
             };
@@ -255,6 +329,7 @@ impl Query for HistoryQuery {
             return status("unavailable", "Spark archive is not configured");
         };
         let state_dir = self.state_dir.clone();
+        let index = self.archived_index.clone();
         self.io(move || {
             let outcome = match query.kind {
                 CaptureKind::RecentInjections => {
@@ -274,6 +349,27 @@ impl Query for HistoryQuery {
                     let capture: TuneResult = serde_json::from_str(&saved.json)
                         .map_err(|_| Status::internal("Saved capture could not be decoded"))?;
                     replay.request(ReplaySource::Saved(&capture), query.spec)
+                }
+                CaptureKind::ArchivedTune => {
+                    let Some(index) = index else {
+                        return status("unavailable", "Archived fits are not configured");
+                    };
+                    let (Some(revision), Some(threshold)) = (query.revision, query.threshold) else {
+                        return status("invalid", "Historical result revision and threshold are required");
+                    };
+                    if query.spec.is_some() || !threshold.is_finite() || threshold < 0.0 {
+                        return status("invalid", "Historical refits require a finite nonnegative raw intensity threshold");
+                    }
+                    match archived::get(&index, &query.id, Some(&revision)) {
+                        Ok(Some(stored)) if stored.entry.refit_available =>
+                            replay.request_historical(stored, threshold),
+                        Ok(Some(_)) => return status("unavailable", "Verified numeric intensity is unavailable"),
+                        Ok(None) => return status("expired", "Archived result changed or is unavailable"),
+                        Err(error) => {
+                            eprintln!("Archived tune refit lookup: {error:#}");
+                            return status("unavailable", "Archived result could not be read");
+                        }
+                    }
                 }
             };
             match outcome {
@@ -303,6 +399,15 @@ pub fn serve(
     state_dir: PathBuf,
     replay_options: Option<ReplayOptions>,
 ) -> Result<()> {
+    serve_with_archived_index(address, state_dir, replay_options, None)
+}
+
+pub fn serve_with_archived_index(
+    address: SocketAddr,
+    state_dir: PathBuf,
+    replay_options: Option<ReplayOptions>,
+    archived_index: Option<PathBuf>,
+) -> Result<()> {
     ensure!(
         address.ip().is_loopback(),
         "TUNE history must listen on loopback"
@@ -313,6 +418,7 @@ pub fn serve(
         .map(Arc::new);
     let service = HistoryQuery {
         state_dir,
+        archived_index,
         replay,
         io_slots: Arc::new(Semaphore::new(8)),
     };
@@ -354,10 +460,88 @@ mod tests {
     }
 
     #[test]
+    fn archived_list_and_get_keep_the_legacy_envelope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let index = dir.path().join("historical.sqlite");
+        archived::Writer::open(&index)?.import(
+            vec![
+                archived::tests::sample(100, 37, 37),
+                archived::tests::sample(101, 37, 31),
+                archived::tests::sample(102, 37, 30),
+            ],
+            Some(5),
+        )?;
+        let service = HistoryQuery {
+            state_dir: dir.path().to_owned(),
+            archived_index: Some(index),
+            replay: None,
+            io_slots: Arc::new(Semaphore::new(1)),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(async {
+                let page = service
+                    .tune_capture_list(rpc(json!({
+                        "version":1,"kind":"archived_tune","filter":"vertical",
+                        "vertical_minimum":31,"limit":1,
+                    })))
+                    .await?
+                    .into_inner();
+                let meta: Value = serde_json::from_str(&page.meta_json)?;
+                assert!(page.result_json.is_empty());
+                assert_eq!(meta["entries"][0]["id"], "spill_101");
+                assert_eq!(meta["matches"], 2);
+                assert_eq!(meta["progress"]["expected"], 5);
+                let next = service
+                    .tune_capture_list(rpc(json!({
+                        "version":1,"kind":"archived_tune","filter":"both","before":meta["next"],
+                    })))
+                    .await?
+                    .into_inner();
+                let next: Value = serde_json::from_str(&next.meta_json)?;
+                assert_eq!(next["entries"][0]["id"], "spill_100");
+                assert!(next["next"].is_null());
+                let request = |revision: Value| {
+                    rpc(json!({
+                        "version":1,"kind":"archived_tune","id":"spill_101","revision":revision,
+                    }))
+                };
+                let result = service
+                    .tune_capture_get(request(meta["entries"][0]["revision"].clone()))
+                    .await?
+                    .into_inner();
+                let fit: Value = serde_json::from_str(&result.result_json)?;
+                assert_eq!(fit["id"], "spill_101");
+                assert_eq!(fit["V"]["early_trajectory"][30]["q"], 0.67);
+                assert!(fit["V"]["early_trajectory"][31]["q"].is_null());
+                let expired = service
+                    .tune_capture_get(request(json!("0".repeat(64))))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&expired.meta_json)?["status"],
+                    "expired"
+                );
+                let recent = service
+                    .tune_capture_list(rpc(json!({
+                        "version":1,"kind":"recent_injections","limit":5,
+                    })))
+                    .await?
+                    .into_inner();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&recent.result_json)?["shots"],
+                    json!([])
+                );
+                Ok(())
+            })
+    }
+
+    #[test]
     fn recent_history_cold_start_revision_and_supported_ranges() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let service = HistoryQuery {
             state_dir: dir.path().to_owned(),
+            archived_index: None,
             replay: None,
             io_slots: Arc::new(Semaphore::new(1)),
         };
@@ -476,6 +660,7 @@ mod tests {
         }
         let query = HistoryQuery {
             state_dir: directory.path().to_owned(),
+            archived_index: None,
             replay: None,
             io_slots: Arc::new(Semaphore::new(1)),
         };

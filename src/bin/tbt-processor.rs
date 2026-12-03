@@ -75,11 +75,18 @@ enum Command {
         archive_known_hosts: Option<PathBuf>,
         #[arg(long, default_value = "/tmp")]
         replay_work_dir: PathBuf,
+        /// Optional read-only saved early-tune index.
+        #[arg(long)]
+        archived_index: Option<PathBuf>,
     },
     /// Restore recent injection history from verified captures and saved trajectory generations.
     RecentSeed(tbt_monitor::tune::replay::seed::SeedOptions),
     /// Print one Recent injections page from a local history database (read-only).
     RecentQuery(RecentQuery),
+    /// Derive one shard of saved early-tune references from local verified archives.
+    ArchivedFitBatch(tbt_monitor::tune::replay::historical::FitBatchOptions),
+    /// Import archive fit batches into a dedicated history index.
+    ArchivedImport(tbt_monitor::tune::replay::historical::ImportOptions),
     /// Run the position replay job prepared by the query sidecar.
     #[command(hide = true)]
     ReplayWorker {
@@ -176,6 +183,7 @@ fn main() -> Result<()> {
             archive_identity_file,
             archive_known_hosts,
             replay_work_dir,
+            archived_index,
         } => {
             use tbt_monitor::tune::{replay::ReplayOptions, rpc};
             let replay = match (
@@ -199,10 +207,14 @@ fn main() -> Result<()> {
                     "Spark replay requires the archive catalog, SSH host, identity and known hosts"
                 ),
             };
-            rpc::serve(listen, state_dir, replay)
+            rpc::serve_with_archived_index(listen, state_dir, replay, archived_index)
         }
         Command::RecentSeed(options) => tbt_monitor::tune::replay::seed::run(options),
         Command::RecentQuery(options) => options.run(),
+        Command::ArchivedFitBatch(options) => {
+            tbt_monitor::tune::replay::historical::fit_batch(options)
+        }
+        Command::ArchivedImport(options) => tbt_monitor::tune::replay::historical::import(options),
         Command::ReplayWorker { job } => tbt_monitor::tune::replay::run_worker(&job),
     }
 }

@@ -8,6 +8,7 @@ use fs2::FileExt;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     fs::{self, File, OpenOptions},
@@ -207,9 +208,15 @@ fn validate_id(id: &str, ms: u64) -> Result<()> {
     Ok(())
 }
 
-/// Return a canonical row ID proven by full Redis tuples. Neither the target
-/// millisecond nor an identical tune value is sufficient evidence for a join.
-fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Option<String>> {
+enum PositionMatch {
+    None,
+    Exact(String, usize),
+    Ambiguous,
+    Conflicting,
+}
+
+/// A join requires a shared immutable position tuple and no conflicting BPMs.
+fn position_match(tx: &Transaction<'_>, id: &str, encoded: &str) -> Result<PositionMatch> {
     let mut candidates = BTreeSet::<String>::new();
     if let Some(prev) = tx
         .query_row("SELECT id FROM aliases WHERE alias=?", [id], |r| r.get(0))
@@ -217,34 +224,40 @@ fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Opt
     {
         candidates.insert(prev);
     }
-    let encoded = serde_json::to_string(keys)?;
     let mut find = tx.prepare_cached(
         "SELECT DISTINCT p.id FROM json_each(?1) e JOIN positions p
          ON p.name=e.key AND p.source_key=json_extract(e.value,'$[0]') AND p.entry_id=json_extract(e.value,'$[1]')")?;
-    for candidate in find.query_map([&encoded], |r| r.get(0))? {
+    for candidate in find.query_map([encoded], |r| r.get(0))? {
         candidates.insert(candidate?);
     }
-    ensure!(
-        candidates.len() <= 1,
-        "ambiguous position evidence for {id}"
-    );
-    let canonical = match candidates.pop_first() {
-        Some(canonical) => {
-            let (overlap, conflicts): (i64, i64) = tx.query_row(
-                "SELECT count(*),
-                        coalesce(sum(p.source_key != json_extract(e.value, '$[0]')
-                                  OR p.entry_id != json_extract(e.value, '$[1]')), 0)
-                 FROM json_each(?1) e JOIN positions p ON p.name=e.key AND p.id=?2",
-                params![encoded, canonical],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            ensure!(
-                overlap > 0 && conflicts == 0,
-                "conflicting acquisition position evidence for {id}"
-            );
-            canonical
-        }
-        None => {
+    if candidates.len() > 1 {
+        return Ok(PositionMatch::Ambiguous);
+    }
+    let Some(canonical) = candidates.pop_first() else {
+        return Ok(PositionMatch::None);
+    };
+    let (overlap, conflicts): (usize, usize) = tx.query_row(
+        "SELECT count(*),
+                coalesce(sum(p.source_key != json_extract(e.value, '$[0]')
+                          OR p.entry_id != json_extract(e.value, '$[1]')), 0)
+         FROM json_each(?1) e JOIN positions p ON p.name=e.key AND p.id=?2",
+        params![encoded, canonical],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if overlap > 0 && conflicts == 0 {
+        PositionMatch::Exact(canonical, overlap)
+    } else {
+        PositionMatch::Conflicting
+    })
+}
+
+fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Option<String>> {
+    let encoded = serde_json::to_string(keys)?;
+    let canonical = match position_match(tx, id, &encoded)? {
+        PositionMatch::Exact(canonical, _) => canonical,
+        PositionMatch::Ambiguous => bail!("ambiguous position evidence for {id}"),
+        PositionMatch::Conflicting => bail!("conflicting acquisition position evidence for {id}"),
+        PositionMatch::None => {
             let oldest: Option<(u64, String)> = tx
                 .query_row(
                     "SELECT source_ms,id FROM shots WHERE evidence IS NOT NULL
@@ -275,6 +288,66 @@ fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Opt
          SELECT ?2,e.key,json_extract(e.value,'$[0]'),json_extract(e.value,'$[1]') FROM json_each(?1) e",
          params![encoded,canonical])?;
     Ok(Some(canonical))
+}
+
+pub(in crate::tune) struct RecordedEarly {
+    pub id: String,
+    pub source_time_ms: u64,
+    pub matched_sources: usize,
+    pub sha256: String,
+    pub trajectory: EarlyTuneTrajectory,
+}
+
+/// Read the published live 37-window fit when archive and live position tuples agree.
+pub(in crate::tune) fn recorded_early(
+    dir: &Path,
+    archive_id: &str,
+    sources: &[SourceProvenance],
+) -> Result<Option<RecordedEarly>> {
+    let Some(mut db) = reader(dir)? else {
+        return Ok(None);
+    };
+    let tx = db.transaction()?;
+    if !has_table(&tx, "injection_profiles")? {
+        return Ok(None);
+    }
+    let keys = position_keys(sources)?;
+    let encoded = serde_json::to_string(&keys)?;
+    let PositionMatch::Exact(id, matched_sources) = position_match(&tx, archive_id, &encoded)?
+    else {
+        return Ok(None);
+    };
+    let recorded_sources: usize =
+        tx.query_row("SELECT count(*) FROM positions WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })?;
+    if matched_sources != keys.len() || matched_sources != recorded_sources {
+        return Ok(None);
+    }
+    let recorded: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT shots.source_ms, p.payload FROM shots JOIN injection_profiles p USING(id)
+             WHERE shots.id=?1 AND p.algorithm=?2 AND p.rank=?3",
+            params![id, EARLY_TUNE_ALGORITHM, LIVE_RANK],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((source_time_ms, payload)) = recorded else {
+        return Ok(None);
+    };
+    ensure!(
+        payload.len() <= 64 * 1024,
+        "early tune payload exceeds 64 KiB"
+    );
+    let trajectory = serde_json::from_str(&payload)?;
+    encode_early_tunes(&trajectory)?;
+    Ok(Some(RecordedEarly {
+        id,
+        source_time_ms,
+        matched_sources,
+        sha256: format!("{:x}", Sha256::digest(payload)),
+        trajectory,
+    }))
 }
 
 fn trim(tx: &Transaction<'_>, beam: bool) -> Result<()> {
@@ -859,4 +932,89 @@ fn project_orbit(
         .map(|(total, &count)| (count > 0).then(|| (total / f64::from(count)) as f32))
         .collect();
     Ok((mean, counts))
+}
+
+#[cfg(test)]
+mod recorded_lookup_tests {
+    use super::*;
+    use crate::tune::injection::{
+        EARLY_TUNE_FIRST_TURN, EARLY_TUNE_STEP_TURNS, EARLY_TUNE_WINDOW_TURNS,
+    };
+
+    #[test]
+    fn recorded_trajectory_requires_exact_position_tuples_without_conflicts() {
+        let state = tempfile::tempdir().unwrap();
+        let target = 1_800_000_000_000_u64;
+        let archive_id = format!("spill_{target}");
+        let source = |id: &str, sequence: u64| SourceProvenance {
+            id: id.into(),
+            source_key: format!("{{BPM}}:{id}:POSITION_RAW_R"),
+            source_stream_id: format!("{target}-{sequence}"),
+            intensity_stream_id: None,
+            sample_count: 30_000,
+            intensity_sample_count: None,
+        };
+        let live_sources = [source("HP101", 10), source("VP102", 11)];
+        let points = |q| {
+            (0..crate::tune::archived::FIT_COUNT)
+                .map(|i| {
+                    let start = EARLY_TUNE_FIRST_TURN + i * EARLY_TUNE_STEP_TURNS;
+                    EarlyTunePoint {
+                        turn_start_1: start,
+                        turn_stop_1: start + EARLY_TUNE_WINDOW_TURNS - 1,
+                        q: Some(q),
+                        beam_evidence: None,
+                        n_channels: None,
+                        reasons: Vec::new(),
+                    }
+                })
+                .collect()
+        };
+        let trajectory = BTreeMap::from([("H".into(), points(0.651)), ("V".into(), points(0.718))]);
+        let payload = encode_early_tunes(&trajectory).unwrap();
+        write(state.path(), |tx| {
+            let id = associate(tx, "live-id", target, &position_keys(&live_sources)?)?.unwrap();
+            store_injection_profile(
+                tx,
+                &id,
+                EARLY_TUNE_ALGORITHM,
+                ProfileEvidence::Live,
+                &payload,
+            )?;
+            Ok(true)
+        })
+        .unwrap();
+
+        let recorded = recorded_early(state.path(), &archive_id, &live_sources)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.id, "live-id");
+        assert_eq!(recorded.matched_sources, 2);
+        assert_eq!(recorded.trajectory, trajectory);
+        assert!(
+            recorded_early(state.path(), &archive_id, &live_sources[..1])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recorded_early(state.path(), &archive_id, &[source("HP101", 12)])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recorded_early(
+                state.path(),
+                &archive_id,
+                &[source("HP101", 10), source("VP102", 12)]
+            )
+            .unwrap()
+            .is_none()
+        );
+        let db = reader(state.path()).unwrap().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM aliases", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }

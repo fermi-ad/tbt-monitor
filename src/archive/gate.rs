@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SOURCE_COUNT;
 
-pub(super) const GATE_VERSION: &str = "raw-intensity-fixed-pairs-v1";
+pub(crate) const GATE_VERSION: &str = "raw-intensity-fixed-pairs-v1";
 const QUALIFIED_MAX_TURNS: usize = 50_000;
 const MAX_TRACES: usize = 512;
 const MAX_PAIRS: usize = 512;
@@ -29,7 +29,7 @@ pub const EARLY_INTENSITY_VERSION: &str = "raw-intensity-threshold-mask-v1";
 /// Beam evidence from one exact-ID raw intensity partner. Bit zero of the
 /// first byte corresponds to stored turn 1. A zero above-threshold bit is a
 /// measured weak turn unless the nonfinite mask marks the sample unavailable.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SourceIntensitySupport {
     stream_id: String,
     threshold: f64,

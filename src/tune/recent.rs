@@ -10,6 +10,7 @@ use super::{
 };
 
 mod store;
+pub(super) use store::recorded_early;
 pub use store::{
     contains_shot, read, read_saved, update_trajectory, upsert_shot, upsert_shot_with_early,
 };

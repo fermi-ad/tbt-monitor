@@ -25,7 +25,7 @@ use super::gate::{
     self, BeamEvidence, EARLY_INTENSITY_TURNS, EARLY_INTENSITY_VERSION, GatePolicy, GateTrace,
     ModeEvidence, ModeSample, SourceIntensitySupport,
 };
-use super::storage::{Catalog, Payload};
+use super::storage::{Catalog, INTENSITY_PREFIX_DIR, Payload};
 type StreamEntry = (String, Vec<(Vec<u8>, Vec<u8>)>);
 type StreamEntries = Vec<StreamEntry>;
 
@@ -64,6 +64,7 @@ const SOFTWARE: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERS
 #[serde(default, deny_unknown_fields)]
 pub struct ArchivePolicy {
     pub retention_enabled: bool,
+    pub intensity_prefix_turns: usize,
     pub gate: GatePolicy,
     pub source_tolerance_ms: u64,
     pub initial_settle_ms: u64,
@@ -83,6 +84,7 @@ impl Default for ArchivePolicy {
     fn default() -> Self {
         Self {
             retention_enabled: false,
+            intensity_prefix_turns: 0,
             gate: GatePolicy::default(),
             source_tolerance_ms: 25,
             initial_settle_ms: 250,
@@ -109,6 +111,10 @@ impl ArchivePolicy {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.intensity_prefix_turns, 0 | EARLY_INTENSITY_TURNS),
+            "intensity_prefix_turns must be 0 or 1000"
+        );
         ensure!(
             self.source_tolerance_ms == 25,
             "source tolerance must be 25 ms"
@@ -150,10 +156,11 @@ impl ArchivePolicy {
         // Positions and lookahead together occupy at most one inventory. Gate
         // prefixes, a second position-sized encoding allowance, four simultaneous
         // node replies, compression, allocator and application overhead fit here.
-        // The two early-turn masks add at most 250 bytes per source.
         let trace_bytes = self.max_samples_per_trace as u64 * 4;
+        let gate_bytes = self.gate.max_turns as u64 * 4;
+        let intensity_bytes = self.intensity_prefix_turns as u64 * 4;
         let working_bound = SOURCE_COUNT as u64 * trace_bytes * 2
-            + SOURCE_COUNT as u64 * self.gate.max_turns as u64 * 4
+            + SOURCE_COUNT as u64 * (gate_bytes + intensity_bytes)
             + self.reader_threads as u64 * 16 * trace_bytes
             + 64 * 1024 * 1024;
         ensure!(
@@ -925,6 +932,7 @@ fn collect_bucket(
 
 struct Intensity {
     prefix: Option<Vec<f32>>,
+    archive_prefix: Option<Vec<u8>>,
     early_support: Option<SourceIntensitySupport>,
     qualified_for_gate: bool,
     provenance: Value,
@@ -977,14 +985,21 @@ fn intensity(
         let early_support =
             SourceIntensitySupport::from_raw(&position.id, &id, source.beam_threshold, &prefix)
                 .context("invalid_early_intensity_identity_or_threshold")?;
+        let archive_count = samples.min(policy.intensity_prefix_turns);
+        let archive_prefix = (archive_count > 0
+            && prefix[..archive_count]
+                .iter()
+                .all(|value| value.is_finite()))
+        .then(|| bytes[..archive_count * 4].to_vec());
         prefix.truncate(count);
-        Ok::<_, anyhow::Error>((prefix, early_support))
+        Ok::<_, anyhow::Error>((prefix, early_support, archive_prefix))
     })();
     match decoded {
-        Ok((prefix, early_support)) => {
+        Ok((prefix, early_support, archive_prefix)) => {
             provenance["qualified_for_gate"] = json!(true);
             Intensity {
                 prefix: Some(prefix),
+                archive_prefix,
                 early_support: Some(early_support),
                 qualified_for_gate: true,
                 provenance,
@@ -997,6 +1012,7 @@ fn intensity(
             provenance["reason"] = json!(reason);
             Intensity {
                 prefix: None,
+                archive_prefix: None,
                 early_support: None,
                 qualified_for_gate: false,
                 provenance,
@@ -1366,8 +1382,7 @@ fn qualify_event(
         })
         .collect::<Vec<_>>();
     let beam = gate::evaluate(&traces, &policy.gate);
-    // Raw intensity is transient gating input; its decoded prefix does not
-    // survive into archival compression or any persistence operation.
+    // Release the decoded gate buffers before compressing the archive.
     drop(traces);
     for intensity in intensities.iter_mut().flatten() {
         intensity.prefix = None;
@@ -1461,7 +1476,7 @@ fn decision_details(
 fn build_manifest(
     config: &SourceConfig,
     event: &mut [Option<Position>],
-    qualified: &Qualified,
+    qualified: &mut Qualified,
     policy: &ArchivePolicy,
     target: u64,
     mut details: Value,
@@ -1469,6 +1484,8 @@ fn build_manifest(
     let mut streams = Vec::new();
     let mut payloads = Vec::new();
     let mut early_sources = BTreeMap::new();
+    let mut intensity_prefixes = BTreeMap::new();
+    let retain_intensity = policy.intensity_prefix_turns > 0;
     for (index, source) in config.sources.iter().enumerate() {
         if !qualified.global_mode.qualified
             || !qualified
@@ -1478,10 +1495,10 @@ fn build_manifest(
         {
             continue;
         }
-        let Some(support) = qualified.intensities[index]
-            .as_ref()
-            .and_then(|i| i.early_support.as_ref())
-        else {
+        let Some(intensity) = qualified.intensities[index].as_mut() else {
+            continue;
+        };
+        let Some(support) = intensity.early_support.take() else {
             continue;
         };
         let Some(position) = event[index].as_mut() else {
@@ -1500,9 +1517,52 @@ fn build_manifest(
             "checksum_sha256": sha256(&bytes), "checksum_fnv1a64": fnv1a64(&bytes),
             "position_quality": position.quality, "source_endpoint": endpoint(source)}));
         payloads.push(Payload { path, bytes });
+        if retain_intensity {
+            let mut row = json!({"source_id": source.id, "status": "invalid",
+                "reason": "nonfinite_intensity_in_archive_prefix"});
+            if let Some(bytes) = intensity.archive_prefix.take() {
+                let samples = bytes.len() / 4;
+                let path = format!("{INTENSITY_PREFIX_DIR}/stream_{index:03}_{}.bin", source.id);
+                row = json!({"source_id": source.id, "status": "retained", "payload_file": path,
+                    "position_stream_id": position.id, "intensity_stream_id": intensity.provenance["stream_id"],
+                    "stream_key": source.intensity_key, "beam_threshold": source.beam_threshold,
+                    "sample_start": 0, "sample_count": samples, "sample_end_exclusive": samples,
+                    "payload_bytes": bytes.len(), "checksum_sha256": sha256(&bytes),
+                    "source_checksum_sha256": intensity.provenance["checksum_sha256"]});
+                if samples < policy.intensity_prefix_turns {
+                    row["status"] = json!("short");
+                    row["reason"] = json!("fewer_than_requested_samples");
+                }
+                payloads.push(Payload { path, bytes });
+            }
+            intensity_prefixes.insert(&source.id, row);
+        }
     }
     details["artifact_type"] = json!("tbt-monitor.captured-spill");
-    details["schema_version"] = json!(1);
+    details["schema_version"] = json!(if retain_intensity { 2 } else { 1 });
+    if retain_intensity {
+        for (index, source) in config.sources.iter().enumerate() {
+            intensity_prefixes.entry(&source.id).or_insert_with(|| {
+                let intensity = qualified.intensities[index].as_ref();
+                let (status, reason) = match event[index].as_ref() {
+                    None => ("missing", "position_not_in_event_bucket"),
+                    Some(position) if !position.quality.structurally_valid => {
+                        ("invalid", "malformed_position")
+                    }
+                    Some(_) => match intensity.and_then(|i| i.reason.as_deref()) {
+                        Some("missing_exact_intensity_partner") => {
+                            ("missing", "missing_exact_intensity_partner")
+                        }
+                        None => ("missing", "position_not_retained"),
+                        Some(reason) => ("invalid", reason),
+                    },
+                };
+                json!({"source_id": source.id, "status": status, "reason": reason})
+            });
+        }
+        details["intensity_prefix_turns"] = json!(policy.intensity_prefix_turns);
+        details["intensity_prefixes"] = json!(intensity_prefixes.into_values().collect::<Vec<_>>());
+    }
     details["target_ms"] = json!(target);
     details["redis_timestamp_ms"] = json!(target);
     details["same_spill_tolerance_ms"] = json!(25);
@@ -1551,12 +1611,13 @@ fn memory_bytes(
             .iter()
             .flatten()
             .map(|i| {
-                let values = i.prefix.as_ref().map_or(0, |p| p.len() * 4);
+                let gate = i.prefix.as_ref().map_or(0, |p| p.capacity() * 4);
+                let prefix = i.archive_prefix.as_ref().map_or(0, Vec::capacity);
                 let masks = i
                     .early_support
                     .as_ref()
                     .map_or(0, SourceIntensitySupport::mask_bytes);
-                (values + masks) as u64
+                (gate + prefix + masks) as u64
             })
             .sum()
     });
@@ -1571,8 +1632,15 @@ fn disk_capacity(spool_dir: &Path, policy: &ArchivePolicy) -> Result<Value> {
         .max((total as f64 * policy.local_reserve_fraction).ceil() as u64);
     // Leave room for a complete uncompressed spill while the temporary archive
     // is being compressed and atomically installed.
-    let next_event_bound =
-        SOURCE_COUNT as u64 * policy.max_samples_per_trace as u64 * 4 + 8 * 1024 * 1024;
+    let prefix_bytes = policy.intensity_prefix_turns as u64 * 4;
+    let intensity_member_budget = if prefix_bytes > 0 {
+        512 + prefix_bytes.next_multiple_of(512)
+    } else {
+        0
+    };
+    let next_event_bound = SOURCE_COUNT as u64
+        * (policy.max_samples_per_trace as u64 * 4 + intensity_member_budget)
+        + 8 * 1024 * 1024;
     Ok(
         json!({"available_bytes": available, "total_bytes": total, "reserve_bytes": reserve,
         "next_event_allowance_bytes": next_event_bound,
@@ -1737,7 +1805,7 @@ pub fn serve(
                 Some(json!({"target_ms": target, "kind": "duplicate", "at_ms": now_ms()}));
             continue;
         }
-        let qualified = qualify_event(
+        let mut qualified = qualify_event(
             &mut nodes,
             &mut global,
             &config,
@@ -1779,8 +1847,14 @@ pub fn serve(
                 wait_until(now_ms().saturating_add(1_000), Some(&heartbeat))?;
                 continue;
             }
-            let (manifest, payloads) =
-                build_manifest(&config, &mut event, &qualified, &policy, target, details);
+            let (manifest, payloads) = build_manifest(
+                &config,
+                &mut event,
+                &mut qualified,
+                &policy,
+                target,
+                details,
+            );
             catalog.store_event(spool_dir, target, &manifest, &payloads, &next)?;
             last_accepted_ms = Some(target);
         } else {
@@ -2150,7 +2224,13 @@ mod tests {
     fn defaults_are_shadow_and_memory_bounded() {
         let policy: ArchivePolicy = serde_json::from_str("{}").unwrap();
         assert!(!policy.retention_enabled);
+        assert_eq!(policy.intensity_prefix_turns, 0);
         policy.validate().unwrap();
+        let mut enabled = policy.clone();
+        enabled.intensity_prefix_turns = 1000;
+        enabled.validate().unwrap();
+        enabled.intensity_prefix_turns = 1001;
+        assert!(enabled.validate().is_err());
         let mut invalid = policy.clone();
         invalid.max_memory_bytes = 128 * 1024 * 1024;
         assert!(invalid.validate().is_err());
@@ -2261,6 +2341,34 @@ mod tests {
         assert_eq!(support.window_supported(702, 128), Some(true));
         assert_eq!(support.turn_supported(999), Some(true));
         assert_eq!(support.turn_supported(1000), None);
+    }
+
+    #[test]
+    fn numeric_prefix_copies_exact_bytes_from_the_existing_partner() {
+        let mut policy = ArchivePolicy::default();
+        policy.gate.max_turns = 512;
+        let source = source();
+        let mut values = vec![201.0; 1100];
+        values[512] = -0.0;
+        values[700] = 200.0;
+        values[1000] = f32::INFINITY;
+        let expected: Vec<_> = values[..1000]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let position = position(0, raw("1000-3", &vec![0.0; values.len()]), &policy).unwrap();
+        let pair = intensity(&source, &position, Some(raw("1000-3", &values)), &policy);
+        assert!(pair.archive_prefix.is_none());
+
+        policy.intensity_prefix_turns = 1000;
+        let pair = intensity(&source, &position, Some(raw("1000-3", &values)), &policy);
+        assert_eq!(pair.archive_prefix.unwrap(), expected);
+        assert_eq!(pair.prefix.unwrap().len(), 512);
+        values[999] = f32::INFINITY;
+        let pair = intensity(&source, &position, Some(raw("1000-3", &values)), &policy);
+        assert!(pair.qualified_for_gate);
+        assert!(pair.archive_prefix.is_none());
+        assert_eq!(pair.early_support.unwrap().turn_supported(999), None);
     }
 
     #[test]

@@ -206,17 +206,19 @@ fn sliding_windows_match_fixed_measurements_and_rejections() {
 }
 
 #[test]
-fn sliding_fit_tracks_a_steady_tune_through_the_1000_turn_prefix() {
+fn numeric_archive_prefix_matches_live_steady_tune() {
     let (mut input, optics) = captured();
+    let original_turns = EARLY_TUNE_MAX_TURN + EARLY_TUNE_STEP_TURNS;
     for trace in &mut input.traces {
         let q = if trace.plane == "H" { 0.6512 } else { 0.7335 };
-        trace.samples = (0..EARLY_TUNE_MAX_TURN)
+        trace.samples = (0..original_turns)
             .map(|i| {
                 let phase = std::f64::consts::TAU * q * i as f64;
                 (100. + (Complex64::from_polar(1., phase) * optics[&trace.id]).re) as f32
             })
             .collect();
-        trace.intensity = Some(vec![201.; EARLY_TUNE_MAX_TURN]);
+        trace.beam_threshold += trace.ring_order;
+        trace.intensity = Some(vec![(trace.beam_threshold + 1.) as f32; original_turns]);
     }
     let modes = checked_modes(
         &input,
@@ -224,15 +226,80 @@ fn sliding_fit_tracks_a_steady_tune_through_the_1000_turn_prefix() {
         &ArchivePolicy::default(),
     );
     assert!(modes.global.qualified);
-    let series = early_trajectory_with(&input, Evidence::Live(Some(&modes)), Ok(&optics));
+    let live = early_trajectory_with(&input, Evidence::Live(Some(&modes)), Ok(&optics));
+
+    let mut prefix = input.clone();
+    prefix.injection_modes = Some(modes);
+    for trace in &mut prefix.traces {
+        trace.samples.truncate(EARLY_TUNE_MAX_TURN);
+        trace
+            .intensity
+            .as_mut()
+            .unwrap()
+            .truncate(EARLY_TUNE_MAX_TURN);
+    }
+    let refit = |input: &SpillInput, optics: &Optics| {
+        early_trajectory_with(
+            input,
+            Evidence::Live(input.injection_modes.as_ref()),
+            Ok(optics),
+        )
+    };
+    assert!(has_refittable_numeric_prefix(&prefix));
+    let series = refit(&prefix, &optics);
+    assert_eq!(series, live);
     for (plane, expected) in [("H", 0.6512), ("V", 0.7335)] {
         let points = &series[plane];
+        assert_eq!(points.len(), 37);
         assert_eq!(points.first().unwrap().turn_start_1, 2);
         assert_eq!(points.last().unwrap().turn_stop_1, 993);
         for p in points {
             assert!(p.reasons.is_empty(), "{p:?}");
             assert!((p.q.unwrap() - expected).abs() < 0.0001, "{p:?}");
         }
+    }
+
+    let mut wrong_optics = optics.clone();
+    for trace in &prefix.traces {
+        let sign = if (trace.ring_order as usize).is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        *wrong_optics.get_mut(&trace.id).unwrap() *=
+            Complex64::from_polar(1.0, sign * 0.55_f64.acos());
+    }
+    let poor_quality = refit(&prefix, &wrong_optics);
+
+    for trace in &mut prefix.traces {
+        if trace.plane == "H" {
+            trace.intensity.as_mut().unwrap().truncate(512);
+        } else {
+            trace.beam_threshold += 1.; // Equality fails the beam threshold.
+        }
+    }
+    let changed = refit(&prefix, &optics);
+    assert_eq!(changed["H"][0], live["H"][0]);
+    let short = changed["H"].last().unwrap();
+    let weak = changed["V"].last().unwrap();
+    let quality = poor_quality["H"].last().unwrap();
+    for (point, expected_reason) in [
+        (short, "missing_paired_intensity"),
+        (weak, "weak_beam"),
+        (quality, "low_spatial_overlap"),
+    ] {
+        assert_eq!(point.q, None);
+        assert!(
+            point.reasons.iter().any(|reason| reason == expected_reason),
+            "{point:?}"
+        );
+        assert_eq!(
+            point
+                .reasons
+                .iter()
+                .any(|reason| reason == "missing_paired_intensity"),
+            expected_reason == "missing_paired_intensity"
+        );
     }
 }
 

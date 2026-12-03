@@ -23,6 +23,7 @@ import selectors
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
@@ -38,6 +39,7 @@ UNCOMPRESSED_LIMIT = 512 * 1024 * 1024
 COMPRESSED_LIMIT = UNCOMPRESSED_LIMIT + 16 * 1024 * 1024
 MANIFEST_LIMIT = 2 * 1024 * 1024
 CHUNK = 1024 * 1024
+INTENSITY_PREFIX_TURNS = 1000
 RELATIVE_ARCHIVE = re.compile(r"(\d{4})/(\d{2})/(\d{2})/spill_(\d+)\.tar\.zst\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 STREAM_ID = re.compile(r"(\d+)-(\d+)\Z")
@@ -243,6 +245,110 @@ def validate_beam_evidence(evidence: object, streams: list[dict]) -> None:
         raise TransferError("invalid_archive", "beam evidence repeats a physical digitizer")
 
 
+def rows_by_source_id(rows: object, name: str) -> dict[str, dict]:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 120:
+        raise TransferError("invalid_archive", f"invalid {name} inventory")
+    indexed = {}
+    for row in rows:
+        source_id = row.get("source_id") if isinstance(row, dict) else None
+        if not isinstance(source_id, str) or not 1 <= len(source_id) <= 64 or source_id in indexed:
+            raise TransferError("invalid_archive", f"invalid or duplicate {name} identity")
+        indexed[source_id] = row
+    return indexed
+
+
+def intensity_mask(value: object, turns: int) -> bytes:
+    if not isinstance(value, str) or len(value) != 2 * ((turns + 7) // 8) or not re.fullmatch(r"[0-9a-f]+", value):
+        raise TransferError("invalid_archive", "invalid early intensity mask")
+    mask = bytes.fromhex(value)
+    if turns % 8 and mask[-1] >> (turns % 8):
+        raise TransferError("invalid_archive", "nonzero intensity mask padding bits")
+    return mask
+
+
+def validate_intensity_prefixes(manifest: dict, expected: dict[str, dict]) -> None:
+    if type(manifest.get("intensity_prefix_turns")) is not int or manifest["intensity_prefix_turns"] != INTENSITY_PREFIX_TURNS:
+        raise TransferError("invalid_archive", "invalid archived intensity prefix size")
+    inventory = rows_by_source_id(manifest.get("stream_inventory"), "position inventory")
+    positions = rows_by_source_id(manifest.get("streams"), "position stream")
+    partners = rows_by_source_id(manifest.get("source_provenance"), "intensity source provenance")
+    prefixes = rows_by_source_id(manifest.get("intensity_prefixes"), "intensity prefix")
+    evidence = manifest.get("early_intensity_evidence")
+    masks = evidence.get("sources") if isinstance(evidence, dict) else None
+    if (inventory.keys() != prefixes.keys() or not isinstance(masks, dict)
+            or masks.keys() != positions.keys() or evidence.get("version") != "raw-intensity-threshold-mask-v1"):
+        raise TransferError("invalid_archive", "incomplete intensity prefix inventory or paired masks")
+    for source_id, row in prefixes.items():
+        status, position = row.get("status"), positions.get(source_id)
+        unavailable = status in ("missing", "invalid")
+        reason = row.get("reason")
+        if unavailable and (len(row) != 3 or not isinstance(reason, str) or not 1 <= len(reason) <= 160):
+            raise TransferError("invalid_archive", "invalid unavailable intensity prefix row")
+        if position is None:
+            if unavailable:
+                continue
+            raise TransferError("invalid_archive", "intensity prefix has no captured position")
+        stream_id = position["stream_id"]
+        partner = partners.get(source_id, {})
+        proof = masks[source_id]
+        threshold = partner.get("beam_threshold")
+        endpoint = position.get("source_endpoint")
+        samples = min(position["sample_count"], INTENSITY_PREFIX_TURNS)
+        if (not re.fullmatch(r"(0|[1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})", stream_id)
+                or any(int(part) >= 2**64 for part in stream_id.split("-"))
+                or not re.fullmatch(r"[HV]P[0-9]{3}", source_id)
+                or position["stream_key"] != f"{{BPM}}:{source_id}:POSITION_RAW_R"
+                or not isinstance(endpoint, str) or not endpoint.startswith("redis://") or len(endpoint) <= 8
+                or any(inventory[source_id].get(field) != position.get(field)
+                       for field in ("stream_key", "digitizer", "bpm_ip", "house", "plane", "source_endpoint"))
+                or partner.get("stream_key") != f"{{BPM}}:{source_id}:INTENSITY_RAW_R"
+                or partner.get("source_endpoint") != endpoint or partner.get("digitizer") != position.get("digitizer")
+                or partner.get("stream_id") != stream_id or partner.get("position_stream_id") != stream_id
+                or partner.get("paired_by_exact_id") is not True or partner.get("qualified_for_gate") is not True
+                or partner.get("sample_count") != position["sample_count"]
+                or partner.get("payload_bytes") != position["payload_bytes"]
+                or type(threshold) not in (int, float) or not 0 <= threshold <= sys.float_info.max
+                or not isinstance(proof, dict) or proof.get("stream_id") != stream_id
+                or type(proof.get("threshold")) not in (int, float) or proof["threshold"] != threshold
+                or type(proof.get("turn_count")) is not int or proof["turn_count"] != samples):
+            raise TransferError("invalid_archive", "intensity prefix conflicts with its raw partner")
+        source_digest = partner.get("checksum_sha256")
+        if not isinstance(source_digest, str) or not SHA256.fullmatch(source_digest.lower()):
+            raise TransferError("invalid_archive", "missing raw intensity provenance checksum")
+        above = intensity_mask(proof.get("above_threshold_hex"), samples)
+        nonfinite = intensity_mask(proof["nonfinite_hex"], samples) if "nonfinite_hex" in proof else bytes(len(above))
+        qualified = integer(partner.get("qualified_prefix_samples"), "qualified intensity prefix", 512)
+        if (qualified > min(position["sample_count"], 50_000)
+                or any(a & b for a, b in zip(above, nonfinite))
+                or any(nonfinite[turn // 8] & (1 << (turn % 8)) for turn in range(min(qualified, samples)))):
+            raise TransferError("invalid_archive", "invalid nonfinite intensity mask")
+        if unavailable:
+            if status != "invalid" or reason != "nonfinite_intensity_in_archive_prefix" or not any(nonfinite):
+                raise TransferError("invalid_archive", "unavailable prefix conflicts with captured intensity evidence")
+            continue
+        short = samples < INTENSITY_PREFIX_TURNS
+        if (any(nonfinite) or status != ("short" if short else "retained")
+                or (reason != "fewer_than_requested_samples" if short else "reason" in row)
+                or row.get("position_stream_id") != stream_id or row.get("intensity_stream_id") != stream_id
+                or row.get("stream_key") != partner["stream_key"]
+                or type(row.get("beam_threshold")) not in (int, float) or row["beam_threshold"] != threshold
+                or integer(row.get("sample_start"), "intensity sample_start") != 0
+                or integer(row.get("sample_end_exclusive"), "intensity sample_end_exclusive") != samples
+                or integer(row.get("sample_count"), "intensity sample_count") != samples
+                or integer(row.get("payload_bytes"), "intensity payload_bytes") != samples * 4):
+            raise TransferError("invalid_archive", "invalid intensity prefix source, bounds or status")
+        prefix_digest, full_digest = row.get("checksum_sha256"), row.get("source_checksum_sha256")
+        if (not isinstance(prefix_digest, str) or not SHA256.fullmatch(prefix_digest.lower())
+                or not isinstance(full_digest, str) or full_digest.lower() != source_digest.lower()
+                or samples == position["sample_count"] and prefix_digest.lower() != full_digest.lower()):
+            raise TransferError("invalid_archive", "intensity prefix checksum conflicts with its raw partner")
+        path = safe_relative(row.get("payload_file"))
+        if not path.startswith("intensity_prefixes/") or not path.endswith(".bin") or len(path.encode()) >= 100 or path in expected:
+            raise TransferError("invalid_archive", "invalid or duplicate intensity payload path")
+        expected[path] = {"bytes": samples * 4, "sha256": prefix_digest.lower(),
+                          "threshold": threshold, "above_threshold": above}
+
+
 def _manifest(manifest: object, header: dict) -> tuple[dict[str, dict], dict]:
     if not isinstance(manifest, dict) or manifest.get("artifact_type") != "tbt-monitor.captured-spill":
         raise TransferError("invalid_archive", "unrecognized captured-spill manifest")
@@ -314,6 +420,13 @@ def _manifest(manifest: object, header: dict) -> tuple[dict[str, dict], dict]:
     if status == "Complete" and present != set(configured):
         raise TransferError("invalid_archive", "Complete capture is missing configured positions")
     validate_beam_evidence(evidence, streams)
+    schema = manifest.get("schema_version", 1)
+    if type(schema) is not int or schema not in (1, 2):
+        raise TransferError("invalid_archive", "unsupported archive schema version")
+    if schema == 2:
+        validate_intensity_prefixes(manifest, expected)
+    elif "intensity_prefixes" in manifest or "intensity_prefix_turns" in manifest:
+        raise TransferError("invalid_archive", "legacy archive declares intensity prefix data")
     return expected, {"capture_status": status, "captured_streams": len(present), "target_ms": target_ms}
 
 
@@ -393,14 +506,23 @@ def verify_archive(path: Path, header: dict, *, zstd: str = "zstd") -> dict:
                 else:
                     if name not in expected or member.size != expected[name]["bytes"]:
                         raise TransferError("invalid_archive", "unexpected payload or payload length mismatch")
+                    payload = expected[name]
                     digest = hashlib.sha256()
-                    remaining = member.size
-                    while remaining:
-                        data = stream.exact(min(CHUNK, remaining))
+                    if "above_threshold" in payload:
+                        data = stream.exact(member.size)
                         digest.update(data)
-                        remaining -= len(data)
-                    if digest.hexdigest() != expected[name]["sha256"]:
-                        raise TransferError("invalid_archive", "position payload SHA256 mismatch")
+                        above, threshold = payload["above_threshold"], payload["threshold"]
+                        for turn, (value,) in enumerate(struct.iter_unpack("<f", data)):
+                            if not math.isfinite(value) or (value > threshold) != bool(above[turn // 8] & (1 << (turn % 8))):
+                                raise TransferError("invalid_archive", "intensity prefix values conflict with threshold mask")
+                    else:
+                        remaining = member.size
+                        while remaining:
+                            data = stream.exact(min(CHUNK, remaining))
+                            digest.update(data)
+                            remaining -= len(data)
+                    if digest.hexdigest() != payload["sha256"]:
+                        raise TransferError("invalid_archive", "payload SHA256 mismatch")
                 padding = (-member.size) % 512
                 if padding and any(stream.exact(padding)):
                     raise TransferError("invalid_archive", "invalid tar member padding")

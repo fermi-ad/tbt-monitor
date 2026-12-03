@@ -1,4 +1,5 @@
 //! The three recent-injection plots share one immutable, acquisition-ordered snapshot.
+pub(super) mod archive;
 mod orbit;
 mod replay;
 pub use replay::RecentReplay;
@@ -130,6 +131,9 @@ pub enum Control {
     Range(TurnRange),
     Step(isize),
     PreviousFlagged(TuneFlag),
+    ArchivedFits,
+    ArchiveRefit,
+    ArchiveRestore,
     Select(usize),
     Pause,
     Live,
@@ -180,11 +184,12 @@ impl EarlyPoint {
             .filter(|q| self.reasons.is_empty() && (0.0..=1.0).contains(q))
     }
 
-    fn missing_archive_beam(&self, evidence: Option<&str>) -> bool {
+    fn missing_archive_beam(&self, evidence: Option<&str>, archived: bool) -> bool {
         let evidence = self.beam_evidence.as_deref().or(evidence);
         self.reasons.iter().any(|reason| {
             reason == "archive_beam_gate_does_not_cover_window"
-                || (evidence == Some("archive_paired_intensity")
+                || (archived && reason == "archive_intensity_coverage_unavailable")
+                || ((archived || evidence == Some("archive_paired_intensity"))
                     && matches!(
                         reason.as_str(),
                         "missing_paired_intensity" | "invalid_intensity"
@@ -208,6 +213,7 @@ pub struct FitSummary {
     /// Most frequent recorded reason in the trailing windows, counted once per window.
     pub trailing_reason: Option<(String, usize)>,
     pub tied_reasons: bool,
+    pub archive_reasons: Vec<(String, usize)>,
 }
 
 impl Plane {
@@ -225,9 +231,23 @@ impl Plane {
     }
 
     pub fn fit_summary(&self, range: TurnRange, evidence: Option<&str>) -> FitSummary {
+        self.summarize_fits(range, evidence, false)
+    }
+
+    pub(super) fn archived_fit_summary(&self) -> FitSummary {
+        self.summarize_fits(TurnRange::FIRST_1000, None, true)
+    }
+
+    fn summarize_fits(
+        &self,
+        range: TurnRange,
+        evidence: Option<&str>,
+        archived: bool,
+    ) -> FitSummary {
         let mut summary = FitSummary::default();
         let mut baseline = None;
         let mut reasons = BTreeMap::new();
+        let mut archive_reasons = BTreeMap::new();
         for (i, window) in range.fits().enumerate() {
             summary.scheduled += 1;
             let point = self.fit(window);
@@ -251,7 +271,7 @@ impl Plane {
                 continue;
             }
             summary.trailing_windows += 1;
-            if point.is_some_and(|fit| fit.missing_archive_beam(evidence)) {
+            if point.is_some_and(|fit| fit.missing_archive_beam(evidence, archived)) {
                 summary.archive_gaps += 1;
             } else if point.is_some_and(|fit| !fit.reasons.is_empty()) {
                 summary.quality_rejects += 1;
@@ -264,6 +284,9 @@ impl Plane {
                 for (i, reason) in fit.reasons.iter().enumerate() {
                     if !fit.reasons[..i].contains(reason) {
                         *reasons.entry(reason.as_str()).or_insert(0) += 1;
+                        if archived {
+                            *archive_reasons.entry(reason.clone()).or_insert(0) += 1;
+                        }
                     }
                 }
             }
@@ -274,7 +297,26 @@ impl Plane {
             summary.trailing_reason = tied.next().map(|(name, n)| (name.to_owned(), n));
             summary.tied_reasons = tied.next().is_some();
         }
+        summary.archive_reasons = archive_reasons.into_iter().collect();
+        summary.archive_reasons.sort_by(|a, b| b.1.cmp(&a.1));
         summary
+    }
+
+    fn validate_fit_windows(&self) -> Result<(), String> {
+        let mut previous_start = 0;
+        for point in &self.early_trajectory {
+            let start = point.turn_start_1;
+            if start <= previous_start
+                || start < FIRST_TURN
+                || (start - FIRST_TURN) % FIT_STEP != 0
+                || point.turn_stop_1 > LAST_TURN
+                || point.turn_stop_1.checked_sub(start) != Some(FIT_TURNS - 1)
+            {
+                return Err("Invalid early tune fit window".into());
+            }
+            previous_start = start;
+        }
+        Ok(())
     }
 }
 
@@ -353,19 +395,7 @@ impl Snapshot {
                 }) {
                     return Err("Invalid beam support for the selected orbit range".into());
                 }
-                let mut previous_start = 0;
-                for point in &plane.early_trajectory {
-                    let start = point.turn_start_1;
-                    if start <= previous_start
-                        || start < FIRST_TURN
-                        || (start - FIRST_TURN) % FIT_STEP != 0
-                        || point.turn_stop_1 > LAST_TURN
-                        || point.turn_stop_1.checked_sub(start) != Some(FIT_TURNS - 1)
-                    {
-                        return Err("Invalid early tune fit window".into());
-                    }
-                    previous_start = start;
-                }
+                plane.validate_fit_windows()?;
             }
         }
         orbit::project(&mut snapshot)?;
@@ -414,6 +444,7 @@ enum Field {
     Limit,
     Range,
     VerticalMinimum,
+    RefitThreshold,
 }
 
 pub struct Edit {
@@ -427,15 +458,24 @@ impl Edit {
             Field::Limit => "Injections (1–200)",
             Field::Range => "Turns (2–1000), start end or one turn",
             Field::VerticalMinimum => "Minimum accepted V fits (1–37)",
+            Field::RefitThreshold => "Private beam threshold (counts)",
         }
     }
     pub fn insert(&mut self, text: &str) {
-        let is_range = self.field == Field::Range;
-        let max = if is_range { 13 } else { 3 };
+        let extra = match self.field {
+            Field::Range => " -–",
+            Field::RefitThreshold => ".+-eE",
+            _ => "",
+        };
+        let max = match self.field {
+            Field::Range => 13,
+            Field::RefitThreshold => 32,
+            _ => 3,
+        };
         if self.text.chars().count() + text.chars().count() <= max
             && text
                 .chars()
-                .all(|c| c.is_ascii_digit() || (is_range && matches!(c, ' ' | '-' | '–')))
+                .all(|c| c.is_ascii_digit() || extra.contains(c))
         {
             self.text.push_str(text);
             self.invalid = false;
@@ -460,6 +500,7 @@ pub struct Recent {
     vertical_minimum: usize,
     pub message: Option<String>,
     pub edit: Option<Edit>,
+    pub(super) archived: Option<archive::ArchivedFits>,
     latest: Option<Arc<Snapshot>>,
     held: Option<Arc<Snapshot>>,
     pause_origin: Option<(TurnRange, Arc<Snapshot>, usize)>,
@@ -485,6 +526,7 @@ impl Default for Recent {
             vertical_minimum: DEFAULT_VERTICAL_MINIMUM,
             message: None,
             edit: None,
+            archived: None,
             latest: None,
             held: None,
             pause_origin: None,
@@ -502,6 +544,7 @@ impl Default for Recent {
 impl Recent {
     pub fn enter(&mut self) {
         self.open = true;
+        self.archived = None;
         self.release_hold();
         self.selection = None;
         self.message = Some("Loading recent beam injections…".into());
@@ -546,7 +589,16 @@ impl Recent {
         if !(1..=FULL_TUNE_FIT_COUNT).contains(&minimum) {
             return false;
         }
-        self.vertical_minimum = minimum;
+        if self.vertical_minimum != minimum {
+            self.vertical_minimum = minimum;
+            if let Some(archive) = self
+                .archived
+                .as_mut()
+                .filter(|a| a.filter == TuneFlag::Vertical)
+            {
+                archive.advance(TuneFlag::Vertical, minimum);
+            }
+        }
         true
     }
 
@@ -599,7 +651,34 @@ impl Recent {
         }
     }
 
+    fn edit(&mut self, field: Field) {
+        self.edit = Some(Edit {
+            field,
+            text: String::new(),
+            invalid: false,
+        });
+    }
+
     pub fn control(&mut self, ctl: Control) {
+        if let Some(archived) = &mut self.archived {
+            match ctl {
+                Control::Live => {
+                    self.archived = None;
+                    self.edit = None;
+                    self.next_poll = 0.0;
+                }
+                Control::PreviousFlagged(filter) => archived.advance(filter, self.vertical_minimum),
+                Control::EditVerticalMinimum => self.edit(Field::VerticalMinimum),
+                Control::ArchiveRefit if archived.can_refit() => self.edit(Field::RefitThreshold),
+                Control::ArchiveRestore => archived.restore(),
+                // Close still closes the enclosing Recent view when it is done explicitly.
+                Control::Close => self.archived = None,
+                _ => {}
+            }
+            if ctl != Control::Close {
+                return;
+            }
+        }
         if self.paused() && ctl == Control::EditLimit {
             let follow = if self.local_replay { "Latest" } else { "Live" };
             self.message = Some(format!("Return to {follow} to change the history depth"));
@@ -624,11 +703,7 @@ impl Recent {
                     }
                     _ => return,
                 };
-                self.edit = Some(Edit {
-                    field,
-                    text: String::new(),
-                    invalid: false,
-                });
+                self.edit(field);
             }
             Control::Range(range) => {
                 if self.view == View::Trajectory {
@@ -647,6 +722,11 @@ impl Recent {
                     self.control(Control::Select(i));
                 }
             }
+            Control::ArchivedFits if self.show_tune_flags() && !self.local_replay => {
+                self.pending = None;
+                self.archived = Some(archive::ArchivedFits::new(self.vertical_minimum));
+            }
+            Control::ArchivedFits | Control::ArchiveRefit | Control::ArchiveRestore => {}
             Control::Select(i) => {
                 self.selection = self
                     .visible()
@@ -681,6 +761,10 @@ impl Recent {
     }
 
     pub fn key(&mut self, key: &KeyEvent) {
+        if self.archived.is_some() && key.code == KeyCode::End {
+            self.control(Control::Live);
+            return;
+        }
         if let Some(edit) = &mut self.edit {
             match key.code {
                 KeyCode::Esc => self.edit = None,
@@ -714,6 +798,16 @@ impl Recent {
                                 }
                             }
                         }
+                        Field::RefitThreshold => {
+                            if let Ok(threshold) = edit.text.parse::<f64>() {
+                                if threshold.is_finite() && threshold >= 0.0 {
+                                    if let Some(archived) = &mut self.archived {
+                                        archived.refit(threshold);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
                     }
                     edit.invalid = true;
                     self.edit = Some(edit);
@@ -722,7 +816,9 @@ impl Recent {
             }
             return;
         }
+        let archived = self.archived.is_some();
         let ctl = match key.code {
+            KeyCode::Esc | KeyCode::Char('j') if archived => Control::Live,
             KeyCode::Esc | KeyCode::Char('j') => Control::Close,
             KeyCode::Char('1') => Control::View(View::ByShot),
             KeyCode::Char('2') => Control::View(View::Trajectory),
@@ -740,6 +836,9 @@ impl Recent {
             KeyCode::Char('g') => Control::PreviousFlagged(TuneFlag::Both),
             KeyCode::Char('v') => Control::PreviousFlagged(TuneFlag::Vertical),
             KeyCode::Char('V') => Control::EditVerticalMinimum,
+            KeyCode::Char('a') => Control::ArchivedFits,
+            KeyCode::Char('r') if archived => Control::ArchiveRefit,
+            KeyCode::Char('o') if archived => Control::ArchiveRestore,
             KeyCode::Char('r' | 't') => Control::EditRange,
             KeyCode::Left | KeyCode::PageUp => Control::Step(-1),
             KeyCode::Right | KeyCode::PageDown => Control::Step(1),
@@ -824,6 +923,9 @@ impl Recent {
     pub fn tick(&mut self, registry: &Handle, now: f64) -> bool {
         if !self.open {
             return false;
+        }
+        if let Some(archived) = &mut self.archived {
+            return archived.tick(registry, now);
         }
         let mut changed = false;
         if let Some(p) = self.pending.take() {

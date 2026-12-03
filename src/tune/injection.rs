@@ -248,6 +248,51 @@ pub(super) fn early_trajectory_archive_paired(
     )
 }
 
+/// A checksum-verified numeric archive prefix supplies the original exact-ID
+/// intensity samples and threshold, just as the raw live inputs do.
+pub(super) fn early_trajectory_archive_numeric(input: &SpillInput) -> EarlyTuneTrajectory {
+    early_trajectory_with(
+        input,
+        Evidence::Live(input.injection_modes.as_ref()),
+        site_optics(),
+    )
+}
+
+pub(super) fn has_refittable_numeric_prefix(input: &SpillInput) -> bool {
+    let Some(modes) = input
+        .injection_modes
+        .as_ref()
+        .filter(|mode| mode.global.qualified)
+    else {
+        return false;
+    };
+    PLANES.iter().any(|(plane, _)| {
+        let mut boards = BTreeSet::new();
+        let mut count = 0;
+        for trace in input.traces.iter().filter(|trace| {
+            trace.plane == *plane
+                && trace.samples.len() >= EARLY_START + LENGTH
+                && trace
+                    .intensity
+                    .as_ref()
+                    .is_some_and(|samples| samples.len() >= EARLY_START + LENGTH)
+                && trace.intensity_stream_id.as_deref() == Some(trace.source_stream_id.as_str())
+                && modes
+                    .digitizers
+                    .get(&trace.digitizer)
+                    .is_some_and(|mode| mode.qualified)
+        }) {
+            boards.insert(&trace.digitizer);
+            count += 1;
+        }
+        count >= MIN_CHANNELS && boards.len() >= MIN_DIGITIZERS
+    })
+}
+
+pub(super) fn check_archive_optics() -> Result<(), &'static str> {
+    site_optics().map(|_| ())
+}
+
 /// A partially recovered archive can extend one plane without changing any
 /// original in-gate fit. Insufficient recovered membership leaves the original
 /// coverage gap. Sufficient membership can also establish a fit-quality failure.

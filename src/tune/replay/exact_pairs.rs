@@ -21,9 +21,9 @@ pub(super) struct Recovery {
     pub(super) evidence: Option<EarlyIntensityEvidence>,
     pub(super) complete: bool,
     pub(super) retry: bool,
-    pairs: usize,
-    captured: usize,
-    gaps: BTreeMap<&'static str, usize>,
+    pub(super) pairs: usize,
+    pub(super) captured: usize,
+    pub(super) gaps: BTreeMap<&'static str, usize>,
 }
 
 impl fmt::Display for Recovery {

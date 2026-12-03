@@ -112,6 +112,71 @@ for that shot. Live evidence takes precedence within a method. Stores created
 before the range view remain readable while the archive seed service verifies
 recent receipts again.
 
+## Archived fits in Ghostty
+
+In **Tune/turn** at **2–1,000**, open **Archived fits**. Press **g** to find
+shots with 37 accepted fits in each plane, or **v** for shots meeting the
+personal vertical minimum. The default is 31. **Shift+V** edits it and
+**Ctrl+S** saves it. The controls step toward older matching shots. **Live**
+or **End** restores the rolling view. **Refit** uses a private intensity
+threshold on a selected archive with usable numeric prefixes. **Indexed**
+restores the reference.
+
+Archived fits use the same IOC endpoints and version-1 JSON envelope. The
+following request variants use `kind: "archived_tune"`.
+
+| IOC endpoint | Additional request fields | Reply |
+| --- | --- | --- |
+| `DR:TUNE_CAPTURE_LIST_RPC` | `filter` (`both` or `vertical`), `vertical_minimum` (1–37), `limit` (1–50), optional `before` cursor or `before_ms` | Metadata rows, progress, and exclusive `next` cursor |
+| `DR:TUNE_CAPTURE_GET_RPC` | Archive `id` and opaque reference `revision` from the list | Indexed trajectory and analysis provenance |
+| `DR:TUNE_REPLAY_REQUEST_RPC` | Archive `id`, `revision`, and finite nonnegative `threshold` in raw counts | Private replay token |
+| `DR:TUNE_REPLAY_GET_RPC` | Replay `token` | Pending status or private trajectory |
+
+List entries include the archive timestamp, accepted H/V counts, evidence,
+and whether numeric data can support a refit. Results carry each scheduled
+window's accepted tune and rejection reasons. Unknown coverage remains a gap.
+The saved-capture RPCs and Recent injections share these endpoints with the
+archive variants and keep their current request and reply shapes.
+
+### Backfill and incremental archive indexing
+
+Use a separate server-owned SQLite file for the derived index. Run the
+producer against the verified archive tree on Spark and a receipt-verified
+copy of the relevant archive and receipt pairs on Iskra. Preserve the
+UTC date directories in the copy. The shard is the first byte of the
+SHA-256 of the archive ID modulo two.
+
+```sh
+# shard 0 on Spark and shard 1 on Iskra
+tbt-processor archived-fit-batch --archive-root "$VERIFIED_ARCHIVE_ROOT" \
+  --shard "$SHARD" --from-ms "$FIRST_MS" --through-ms "$LAST_MS" \
+  --output "$BATCH"
+
+# one importer for both completed batches
+tbt-processor archived-import --index "$INDEX" "$SPARK_BATCH" "$ISKRA_BATCH"
+```
+
+Pass `--recent-state-dir` with a consistent copy of the Recent database
+when exact recorded trajectories are available. An authorized source-network
+run can add `--recover-exact-intensity --sources` with the matching source
+inventory. Only original stream IDs and payloads that match the archived
+provenance qualify. The default reads the archive and receipts alone.
+
+Run bounded date ranges and repeat the recent ranges to pick up late
+receipts. A matching index snapshot passed as `--skip-index` skips references
+which need no further recovery. Set the importer’s optional `--expected`
+to the total verified receipts in the selected scan. The batch command
+prints derived, skipped, unavailable and failed counts. Retry failed ranges
+using a fresh output filename. Importing the same successful records is
+idempotent. Reports distinguish completely unavailable results from the
+index count of captures with any missing coverage.
+
+Supply `--archived-index "$INDEX"` to `history-serve`, with the file on a
+read-only mount from its own directory. The importer is the only writer.
+The existing reflected IOC mapping carries these variants. The existing
+restricted Spark archive reader supplies waveforms to the deadline-bound
+private replay worker. The index contains the trajectories and provenance.
+
 ## Local replay and analysis
 
 The native reader accepts a local state directory containing

@@ -380,7 +380,13 @@ mod tests {
         screen.handle_event(Event::Paste("37".into()), &registry);
         key(&mut screen, &registry, KeyCode::Enter);
         assert_eq!(screen.dashboard.state.tune.recent.limit, 37);
-        assert!(screen.dashboard.state.tune.recent.set_vertical_minimum(33));
+        click(&mut screen, &registry, "Archived fits (a)");
+        screen.handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)),
+            &registry,
+        );
+        screen.handle_event(Event::Paste("33".into()), &registry);
+        key(&mut screen, &registry, KeyCode::Enter);
         screen.handle_event(
             Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
             &registry,
@@ -397,6 +403,8 @@ mod tests {
                 33,
             ))
         );
+        key(&mut screen, &registry, KeyCode::End);
+        assert!(screen.dashboard.state.tune.recent.open);
         key(&mut screen, &registry, KeyCode::Esc);
         assert!(!screen.wants_quit());
         assert!(!screen.dashboard.state.tune.recent.open);
