@@ -177,6 +177,26 @@ The existing reflected IOC mapping carries these variants. The existing
 restricted Spark archive reader supplies waveforms to the deadline-bound
 private replay worker. The index contains the trajectories and provenance.
 
+### December 3 validation
+
+| Case | Result |
+| --- | --- |
+| Spark shard 0, December 2 07:36:25 UTC | Receipt verified. H 14/37 and V 16/37 with 21 uncovered windows per plane. |
+| Iskra shard 1, December 2 20:05:13 UTC | Receipt verified. All position identities matched the recorded fits. H 36/37 and V 17/37 with the recorded quality rejections. |
+| Single-writer import | Both shards produced two distinct rows. Re-importing either batch preserved the row count. |
+| Paired numerical fixture | The original thresholds gave identical accepted H and V fits at all 37 centers using a live waveform and its 1,000-turn prefix. Raising the threshold at sample equality produced a beam-quality rejection. |
+| CLX29 fixture IOC and Ghostty | The 207-row index included the two real captures and 205 synthetic rows for navigation. V cutoffs of 31 and 30 returned three and four matches. The 37/37 shortcut reached older rows and an in-flight navigation request recovered after restarting the fixture IOC. |
+
+An optimized localhost archive test with 120 sources and 30,000 samples
+per source added a median 425,982 compressed bytes per capture. Median
+collector startup through commit was 0.443 s for both formats and receiver
+launch through receipt was 0.211 s for schema 1 and 0.237 s for schema 2.
+With 50,000 samples per source and 12 events spaced five seconds apart,
+the longest commit took 1.523 s and RSS sampled after commits reached
+100,335,616 bytes. These measurements use synthetic waveforms and local
+transfer. Production peak RSS, sustained offload, and spool headroom
+belong to the rollout checks.
+
 ## Local replay and analysis
 
 The native reader accepts a local state directory containing
