@@ -208,6 +208,27 @@ the longest commit took 1.523 s and RSS sampled after commits reached
 transfer. Production peak RSS, sustained offload, and spool headroom
 belong to the rollout checks.
 
+### December 3 production rollout
+
+Spark and Iskra calculated disjoint batches of 6,683 and 6,722 verified
+archives. The production import matched all 13,405 archive IDs and both
+receipt digests. The resulting index held 200 exact recorded trajectories
+and 13,205 gate-backed trajectories with evidence gaps. All 70 archives
+overlapping the surviving live intensity streams had an exact recorded
+trajectory.
+
+From CLX29, the production IOC returned all 200 rolling shots, paged
+through archived shots older than the rolling view, and returned the
+expected trajectories for the two December 2 validation captures. At the
+end of this backfill, the index had zero dual-perfect shots, zero V ≥31/37,
+and two V 25/37. These counts describe the evidence for that snapshot.
+
+The production collector enabled 1,000-turn numeric prefixes at 14:59 UTC
+after the receiver, offloader, and replay reader passed compatibility
+checks. The first receipt and private refit from new production beam were
+pending at the end of the rollout checks. Both were qualified against an
+isolated schema-2 archive on Spark and CLX29.
+
 ## Local replay and analysis
 
 The native reader accepts a local state directory containing

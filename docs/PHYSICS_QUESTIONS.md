@@ -294,5 +294,11 @@ despite late vertical beam evidence. A vertical quality rejection
 has a different interpretation from unknown coverage. Always report
 the reference method and evidence with a historical match.
 
+The production backfill on December 3 contained no dual-perfect or V ≥31/37
+matches. The December 2 22:46:07 UTC example showed 37/37 in both planes live.
+Its surviving position archive and 512-turn gate yield H 16/37 and V 16/37
+in the index. The live intensity streams available at backfill began at
+01:28 UTC on December 3, after that shot.
+
 See [DD-028](DESIGN_DECISIONS.md#dd-028--index-early-tune-from-receipt-verified-delivery-ring-archives)
 for the archive retention and private refit choices.
