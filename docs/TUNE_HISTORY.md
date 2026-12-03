@@ -249,6 +249,19 @@ checks. The first receipt and private refit from new production beam were
 pending at the end of the rollout checks. Both were qualified against an
 isolated schema-2 archive on Spark and CLX29.
 
+### December 3 position-only rollout
+
+CLX29 verified the frozen census through both modes. Position only returned
+1,092 dual 37/37 shots and 3,508 shots at V ≥31/37. In the Ghostty pilot, `i`
+kept `spill_1796257539920` selected while switching between H37/V37 in
+Position only and H16/V16 in Beam verified.
+
+The production history services switched at 1:22 p.m. Central. The import
+matched all 13,405 frozen rows to their receipts, and the catch-up pass
+processed 48 new verified receipts. The production IOC returned 13,457
+position results at the CLX29 check, and a private beam refit succeeded on
+retained numeric intensity from `spill_1796325747820`.
+
 ## Local replay and analysis
 
 The native reader accepts a local state directory containing
