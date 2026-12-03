@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use crossterm::event::{KeyCode, KeyEvent};
 use epics_client::{data::PvData, pva::PvaError};
 use pv_registry::Handle;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -132,6 +132,7 @@ pub enum Control {
     Step(isize),
     PreviousFlagged(TuneFlag),
     ArchivedFits,
+    ArchiveMode(FitMode),
     ArchiveRefit,
     ArchiveRestore,
     Select(usize),
@@ -143,6 +144,30 @@ pub enum Control {
 pub enum TuneFlag {
     Vertical,
     Both,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    #[default]
+    BeamVerified,
+    PositionOnly,
+}
+
+impl FitMode {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BeamVerified => "Beam verified",
+            Self::PositionOnly => "Position only",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::BeamVerified => Self::PositionOnly,
+            Self::PositionOnly => Self::BeamVerified,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -166,6 +191,8 @@ pub struct Plane {
     pub orbit: Vec<Option<f64>>,
     #[serde(default)]
     pub orbit_counts: Option<Vec<u16>>,
+    #[serde(default)]
+    pub(super) position_quality_reasons: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -668,6 +695,7 @@ impl Recent {
                     self.next_poll = 0.0;
                 }
                 Control::PreviousFlagged(filter) => archived.advance(filter, self.vertical_minimum),
+                Control::ArchiveMode(mode) => archived.set_mode(mode, self.vertical_minimum),
                 Control::EditVerticalMinimum => self.edit(Field::VerticalMinimum),
                 Control::ArchiveRefit if archived.can_refit() => self.edit(Field::RefitThreshold),
                 Control::ArchiveRestore => archived.restore(),
@@ -726,7 +754,10 @@ impl Recent {
                 self.pending = None;
                 self.archived = Some(archive::ArchivedFits::new(self.vertical_minimum));
             }
-            Control::ArchivedFits | Control::ArchiveRefit | Control::ArchiveRestore => {}
+            Control::ArchivedFits
+            | Control::ArchiveMode(_)
+            | Control::ArchiveRefit
+            | Control::ArchiveRestore => {}
             Control::Select(i) => {
                 self.selection = self
                     .visible()
@@ -837,6 +868,9 @@ impl Recent {
             KeyCode::Char('v') => Control::PreviousFlagged(TuneFlag::Vertical),
             KeyCode::Char('V') => Control::EditVerticalMinimum,
             KeyCode::Char('a') => Control::ArchivedFits,
+            KeyCode::Char('i') if archived => {
+                Control::ArchiveMode(self.archived.as_ref().unwrap().mode.other())
+            }
             KeyCode::Char('r') if archived => Control::ArchiveRefit,
             KeyCode::Char('o') if archived => Control::ArchiveRestore,
             KeyCode::Char('r' | 't') => Control::EditRange,

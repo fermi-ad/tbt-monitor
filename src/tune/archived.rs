@@ -15,6 +15,11 @@ use super::{
     },
 };
 
+mod position;
+pub(crate) use position::EVIDENCE as POSITION_EVIDENCE;
+pub(super) use position::get as get_position;
+pub use position::{PositionPlane, PositionRecord, position_indexed};
+
 pub const FIT_COUNT: usize = (EARLY_TUNE_MAX_TURN - EARLY_TUNE_FIRST_TURN + 1
     - EARLY_TUNE_WINDOW_TURNS)
     / EARLY_TUNE_STEP_TURNS
@@ -77,9 +82,17 @@ pub struct Entry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Progress {
     pub indexed: u64,
-    /// Captures with at least one window lacking usable beam evidence.
+    /// Beam results with incomplete evidence, or terminal position-only results.
     pub unavailable: u64,
     pub expected: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    #[default]
+    BeamVerified,
+    PositionOnly,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -210,15 +223,37 @@ impl Writer {
         let db = Connection::open(path)
             .with_context(|| format!("open historical tune index {}", path.display()))?;
         db.busy_timeout(Duration::from_millis(900))?;
+        db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(position::SCHEMA)?;
         Ok(Self(db))
     }
 
     pub fn import(&mut self, records: Vec<Record>, expected: Option<u64>) -> Result<Progress> {
+        self.import_records(records, Vec::new(), expected, FitMode::BeamVerified)
+    }
+
+    pub fn import_with_positions(
+        &mut self,
+        records: Vec<Record>,
+        positions: Vec<PositionRecord>,
+        expected: Option<u64>,
+    ) -> Result<Progress> {
+        self.import_records(records, positions, expected, FitMode::PositionOnly)
+    }
+
+    fn import_records(
+        &mut self,
+        records: Vec<Record>,
+        positions: Vec<PositionRecord>,
+        expected: Option<u64>,
+        mode: FitMode,
+    ) -> Result<Progress> {
         ensure!(
-            records.len() <= MAX_IMPORT_RECORDS,
+            records.len() <= MAX_IMPORT_RECORDS && positions.len() <= MAX_IMPORT_RECORDS,
             "historical batch exceeds record limit"
         );
+        let update_beam_progress = mode == FitMode::BeamVerified || !records.is_empty();
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -259,13 +294,27 @@ impl Writer {
                 ],
             )?;
         }
-        if let Some(expected) = expected {
-            tx.execute(
-                "UPDATE progress SET expected = max(coalesce(expected, 0), ?1) WHERE singleton = 1",
-                [expected],
-            )?;
+        for record in positions {
+            position::insert(&tx, record)?;
         }
-        let progress = progress(&tx)?;
+        if let Some(expected) = expected {
+            if update_beam_progress {
+                tx.execute(
+                    "UPDATE progress SET expected = max(coalesce(expected, 0), ?1) WHERE singleton = 1",
+                    [expected],
+                )?;
+            }
+            if mode == FitMode::PositionOnly {
+                tx.execute(
+                    "UPDATE position_progress SET expected = max(coalesce(expected, 0), ?1) WHERE singleton = 1",
+                    [expected],
+                )?;
+            }
+        }
+        let progress = match mode {
+            FitMode::BeamVerified => progress(&tx)?,
+            FitMode::PositionOnly => position::progress(&tx)?,
+        };
         tx.commit()?;
         Ok(progress)
     }
@@ -313,6 +362,26 @@ pub fn list(
     before_ms: Option<u64>,
     limit: usize,
 ) -> Result<Page> {
+    list_for_mode(
+        path,
+        FitMode::BeamVerified,
+        filter,
+        minimum,
+        before,
+        before_ms,
+        limit,
+    )
+}
+
+pub(super) fn list_for_mode(
+    path: &Path,
+    mode: FitMode,
+    filter: Filter,
+    minimum: usize,
+    before: Option<&Cursor>,
+    before_ms: Option<u64>,
+    limit: usize,
+) -> Result<Page> {
     ensure!(
         (1..=FIT_COUNT).contains(&minimum),
         "vertical fit minimum must be 1–{FIT_COUNT}"
@@ -334,13 +403,31 @@ pub fn list(
     };
     let mut db = reader(path)?;
     let tx = db.transaction()?;
+    let (table, evidence) = match mode {
+        FitMode::BeamVerified => ("archived_fits", "evidence,refit".to_owned()),
+        FitMode::PositionOnly => {
+            if !position::has_table(&tx)? {
+                return Ok(Page {
+                    entries: Vec::new(),
+                    next: None,
+                    progress: Progress {
+                        indexed: 0,
+                        unavailable: 0,
+                        expected: None,
+                    },
+                    matches: 0,
+                });
+            }
+            (position::TABLE, format!("'{}',0", position::EVIDENCE))
+        }
+    };
     let mut entries = {
-        let mut statement = tx.prepare(
-            "SELECT id,source_ms,revision,h_accepted,v_accepted,evidence,refit FROM archived_fits
+        let mut statement = tx.prepare(&format!(
+            "SELECT id,source_ms,revision,h_accepted,v_accepted,{evidence} FROM {table}
              WHERE h_accepted >= ?1 AND v_accepted >= ?2 AND (source_ms,id) < (?3,?4)
                AND (?5 IS NULL OR source_ms < ?5)
              ORDER BY source_ms DESC,id DESC LIMIT ?6",
-        )?;
+        ))?;
         let rows = statement.query_map(
             params![
                 h,
@@ -364,12 +451,17 @@ pub fn list(
         None
     };
     let matches = tx.query_row(
-        "SELECT count(*) FROM archived_fits WHERE h_accepted >= ?1 AND v_accepted >= ?2
-         AND (?3 IS NULL OR source_ms < ?3)",
+        &format!(
+            "SELECT count(*) FROM {table} WHERE h_accepted >= ?1 AND v_accepted >= ?2
+         AND (?3 IS NULL OR source_ms < ?3)"
+        ),
         params![h, v, before_ms.map(|_| date)],
         |row| row.get(0),
     )?;
-    let progress = progress(&tx)?;
+    let progress = match mode {
+        FitMode::BeamVerified => progress(&tx)?,
+        FitMode::PositionOnly => position::progress(&tx)?,
+    };
     tx.commit()?;
     Ok(Page {
         entries,
@@ -443,6 +535,247 @@ pub(super) mod tests {
             h: plane(h),
             v: plane(v),
         }
+    }
+
+    pub fn position_sample(ms: u64, h: usize, v: usize) -> PositionRecord {
+        let plane = |accepted: usize| PositionPlane {
+            accepted,
+            scheduled: FIT_COUNT,
+            accepted_inside_gate: accepted.min(16),
+            q: (0..FIT_COUNT)
+                .map(|i| (i < accepted).then_some(0.67))
+                .collect(),
+            quality_reasons: if accepted < FIT_COUNT {
+                [("weak_peak".into(), FIT_COUNT - accepted)].into()
+            } else {
+                Default::default()
+            },
+        };
+        PositionRecord {
+            kind: POSITION_EVIDENCE.into(),
+            id: format!("spill_{ms}"),
+            source_time_ms: ms,
+            archive_sha256: "a".repeat(64),
+            manifest_sha256: "b".repeat(64),
+            archive_schema: 1,
+            algorithm: super::super::injection::EARLY_TUNE_ALGORITHM.into(),
+            optics_sha256: super::super::injection::OPTICS_TABLE_SHA256.into(),
+            gate_first_turn: Some(1),
+            gate_last_turn: Some(512),
+            h: Some(plane(h)),
+            v: Some(plane(v)),
+            unavailable_reason: None,
+        }
+    }
+
+    pub fn unavailable_position(ms: u64) -> PositionRecord {
+        let mut record = position_sample(ms, 0, 0);
+        record.h = None;
+        record.v = None;
+        record.gate_first_turn = None;
+        record.gate_last_turn = None;
+        record.unavailable_reason = Some("archive_acquisition_mode_unavailable".into());
+        record
+    }
+
+    #[test]
+    fn position_migration_preserves_legacy_readers_and_beam_revisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.sqlite");
+        let beam = sample(15, 16, 16);
+        let db = Connection::open(&path)?;
+        db.execute_batch(SCHEMA)?;
+        Writer(db).import(vec![beam.clone()], Some(42))?;
+        let before = get(&path, &beam.id, None)?.unwrap();
+        assert!(!position_indexed(
+            &path,
+            &beam.id,
+            &beam.archive_sha256,
+            &beam.manifest_sha256
+        )?);
+        assert!(get_position(&path, &beam.id, None)?.is_none());
+        let older_index = list_for_mode(
+            &path,
+            FitMode::PositionOnly,
+            Filter::Both,
+            31,
+            None,
+            None,
+            20,
+        )?;
+        assert_eq!(older_index.progress.indexed, 0);
+        assert_eq!(older_index.progress.expected, None);
+
+        let mut writer = Writer::open(&path)?;
+        let pos = position_sample(15, FIT_COUNT, 31);
+        let encoded = serde_json::to_value(&pos)?;
+        assert!(encoded.get("unavailable_reason").is_none());
+        assert!(encoded.get("H").is_some());
+        assert!(encoded.get("V").is_some());
+        let positions = writer.import_with_positions(
+            vec![],
+            vec![serde_json::from_value(encoded)?],
+            Some(100),
+        )?;
+        assert_eq!(
+            (positions.indexed, positions.unavailable, positions.expected),
+            (1, 0, Some(100))
+        );
+        assert_eq!(
+            list(&path, Filter::Both, 31, None, None, 20)?
+                .progress
+                .expected,
+            Some(42)
+        );
+        let beam_after = get(&path, &beam.id, Some(&before.entry.revision))?.unwrap();
+        assert_eq!(beam_after.record.plot(), before.record.plot());
+        assert!(position_indexed(
+            &path,
+            &beam.id,
+            &beam.archive_sha256,
+            &beam.manifest_sha256
+        )?);
+        assert!(position_indexed(&path, &beam.id, &beam.archive_sha256, &"c".repeat(64)).is_err());
+        let position_after = get_position(&path, &beam.id, None)?.unwrap();
+        assert_ne!(position_after.entry.revision, before.entry.revision);
+        assert_eq!(position_after.entry.evidence, POSITION_EVIDENCE);
+        assert!(!position_after.entry.refit_available);
+        Ok(())
+    }
+
+    #[test]
+    fn position_writes_are_atomic_and_terminal_rows_are_counted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.sqlite");
+        let mut writer = Writer::open(&path)?;
+        assert!(
+            writer
+                .import_with_positions(vec![], vec![position_sample(20, 37, 37)], Some(99))
+                .is_err()
+        );
+        let mut wrong_archive = position_sample(21, 37, 37);
+        wrong_archive.archive_sha256 = "c".repeat(64);
+        assert!(
+            writer
+                .import_with_positions(
+                    vec![sample(20, 16, 16), sample(21, 37, 37)],
+                    vec![position_sample(20, 37, 37), wrong_archive],
+                    Some(99),
+                )
+                .is_err()
+        );
+        assert!(get(&path, "spill_20", None)?.is_none());
+        assert!(get_position(&path, "spill_20", None)?.is_none());
+        let progress = writer.import_with_positions(
+            vec![
+                sample(20, 16, 16),
+                sample(21, 37, 37),
+                sample(22, 0, 0),
+                sample(23, 16, 16),
+            ],
+            vec![
+                unavailable_position(20),
+                position_sample(21, 37, 37),
+                position_sample(22, 0, 0),
+                position_sample(23, 16, 31),
+            ],
+            Some(10),
+        )?;
+        assert_eq!(
+            (progress.indexed, progress.unavailable, progress.expected),
+            (4, 1, Some(10))
+        );
+        let terminal = get_position(&path, "spill_20", None)?.unwrap();
+        assert!(terminal.record.unavailable_reason.is_some());
+        assert!(position_indexed(
+            &path,
+            "spill_20",
+            &"a".repeat(64),
+            &"b".repeat(64)
+        )?);
+        assert_eq!(list(&path, Filter::Both, 31, None, None, 10)?.matches, 1);
+        let page = list_for_mode(
+            &path,
+            FitMode::PositionOnly,
+            Filter::Vertical,
+            31,
+            None,
+            None,
+            1,
+        )?;
+        assert_eq!(page.matches, 2);
+        assert_eq!(page.entries[0].id, "spill_23");
+        let next = list_for_mode(
+            &path,
+            FitMode::PositionOnly,
+            Filter::Vertical,
+            31,
+            page.next.as_ref(),
+            None,
+            1,
+        )?;
+        assert_eq!(next.entries[0].id, "spill_21");
+        assert!(next.next.is_none());
+        assert_eq!(
+            list_for_mode(
+                &path,
+                FitMode::PositionOnly,
+                Filter::Both,
+                31,
+                None,
+                Some(21),
+                10
+            )?
+            .matches,
+            0
+        );
+
+        let improved =
+            writer.import_with_positions(vec![], vec![position_sample(20, 37, 37)], None)?;
+        assert_eq!((improved.indexed, improved.unavailable), (4, 0));
+        assert!(get_position(&path, "spill_20", Some(&terminal.entry.revision))?.is_none());
+        let repeated =
+            writer.import_with_positions(vec![], vec![unavailable_position(20)], Some(9))?;
+        assert_eq!(
+            (repeated.indexed, repeated.unavailable, repeated.expected),
+            (4, 0, Some(10))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn position_write_rechecks_grid_gate_counts_and_quality_reasons() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.sqlite");
+        let mut writer = Writer::open(&path)?;
+        writer.import(vec![sample(10, 16, 16)], None)?;
+        let good = serde_json::to_value(position_sample(10, 37, 31))?;
+        for (key, value) in [
+            ("/archive_schema", json!(0)),
+            ("/source_time_ms", json!(11)),
+            ("/gate_last_turn", json!(511)),
+            ("/V/accepted_inside_gate", json!(15)),
+            ("/V/accepted", json!(32)),
+            ("/V/q/0", json!(2.0)),
+            ("/V/quality_reasons", json!({"weak_peak": 5})),
+            ("/V/quality_reasons", json!({"weak_peak": 7})),
+            ("/V", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            *bad.pointer_mut(key).unwrap() = value;
+            assert!(
+                writer
+                    .import_with_positions(vec![], vec![serde_json::from_value(bad)?], None)
+                    .is_err(),
+                "accepted invalid {key}"
+            );
+        }
+        let progress = writer.import_with_positions(vec![], vec![], Some(8))?;
+        assert_eq!(
+            (progress.indexed, progress.unavailable, progress.expected),
+            (0, 0, Some(8))
+        );
+        Ok(())
     }
 
     #[test]

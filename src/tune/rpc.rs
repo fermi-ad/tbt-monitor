@@ -1,7 +1,12 @@
 //! The read-only PVA bridge forwards these unary calls from the Delivery Ring IOC.
 //! JSON metadata stays separate from the original schema-1 result bytes.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -11,7 +16,7 @@ use tonic::{Request, Response, Status, transport::Server};
 
 use super::{
     MeasurementSpec, TuneResult,
-    archived::{self, Filter},
+    archived::{self, Filter, FitMode},
     history::{self, Cursor, GetError},
     replay::{ReplayOptions, ReplayQueue, ReplaySource, ReplayStatus},
 };
@@ -50,6 +55,7 @@ struct ListRequest {
     known_revision: Option<String>,
     filter: Option<Filter>,
     vertical_minimum: Option<usize>,
+    fit_mode: Option<FitMode>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +64,7 @@ struct GetRequest {
     id: String,
     generation: Option<u64>,
     revision: Option<String>,
+    fit_mode: Option<FitMode>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +75,7 @@ struct ReplayRequest {
     spec: Option<MeasurementSpec>,
     revision: Option<String>,
     threshold: Option<f64>,
+    fit_mode: Option<FitMode>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +124,53 @@ fn reply(mut metadata: Value, result_json: String) -> Reply {
 
 fn status(state: &str, message: &str) -> Reply {
     reply(json!({"status": state, "message": message}), String::new())
+}
+
+fn archived_status(mode: FitMode, state: &str, message: &str) -> Reply {
+    reply(
+        json!({"status": state, "message": message, "fit_mode": mode}),
+        String::new(),
+    )
+}
+
+fn archived_result(mode: FitMode, entry: archived::Entry, plot: Value) -> Reply {
+    let mut metadata = serde_json::to_value(entry)
+        .map_err(|_| Status::internal("Could not encode historical metadata"))?;
+    metadata["status"] = json!("ok");
+    metadata["fit_mode"] = json!(mode);
+    reply(metadata, plot.to_string())
+}
+
+fn archived_get(index: &Path, id: &str, revision: Option<&str>, mode: FitMode) -> Reply {
+    let found = match mode {
+        FitMode::BeamVerified => archived::get(index, id, revision).map(|stored| {
+            stored.map(|stored| archived_result(mode, stored.entry, stored.record.plot()))
+        }),
+        FitMode::PositionOnly => archived::get_position(index, id, revision).and_then(|stored| {
+            let Some(stored) = stored else {
+                return Ok(None);
+            };
+            if let Some(reason) = &stored.record.unavailable_reason {
+                return Ok(Some(reply(
+                    json!({"status": "unavailable", "fit_mode": mode,
+                        "message": "Position-only fit is unavailable", "unavailable_reason": reason}),
+                    String::new(),
+                )));
+            }
+            Ok(Some(archived_result(mode, stored.entry, stored.record.plot()?)))
+        }),
+    };
+    match found {
+        Ok(Some(result)) => result,
+        Ok(None) if revision.is_some() => {
+            archived_status(mode, "expired", "Archived result changed or is unavailable")
+        }
+        Ok(None) => archived_status(mode, "unavailable", "Archived result is unavailable"),
+        Err(error) => {
+            eprintln!("Archived tune read: {error:#}");
+            archived_status(mode, "unavailable", "Archived result could not be read")
+        }
+    }
 }
 
 fn read_error(error: GetError) -> Reply {
@@ -207,17 +262,19 @@ impl Query for HistoryQuery {
             return Err(Status::invalid_argument("Page size must be 1 through 50"));
         }
         if matches!(query.kind, CaptureKind::ArchivedTune) {
+            let mode = query.fit_mode.unwrap_or_default();
             let Some(index) = self.archived_index.clone() else {
-                return status("unavailable", "Archived fits are not configured");
+                return archived_status(mode, "unavailable", "Archived fits are not configured");
             };
             let minimum = query.vertical_minimum.unwrap_or(31);
             if !(1..=archived::FIT_COUNT).contains(&minimum) {
-                return status("invalid", "Vertical minimum must be 1 through 37");
+                return archived_status(mode, "invalid", "Vertical minimum must be 1 through 37");
             }
             return self
                 .io(move || {
-                    match archived::list(
+                    match archived::list_for_mode(
                         &index,
+                        mode,
                         query.filter.unwrap_or(Filter::Both),
                         minimum,
                         query.before.as_ref(),
@@ -226,14 +283,14 @@ impl Query for HistoryQuery {
                     ) {
                         Ok(page) => reply(
                             json!({
-                                "status": "ok", "entries": page.entries, "next": page.next,
+                                "status": "ok", "fit_mode": mode, "entries": page.entries, "next": page.next,
                                 "progress": page.progress, "matches": page.matches,
                             }),
                             String::new(),
                         ),
                         Err(error) => {
                             eprintln!("Archived tune list: {error:#}");
-                            status("unavailable", "Archived fit index could not be read")
+                            archived_status(mode, "unavailable", "Archived fit index could not be read")
                         }
                     }
                 })
@@ -271,30 +328,15 @@ impl Query for HistoryQuery {
     async fn tune_capture_get(&self, rpc: Request<QueryRequest>) -> Reply {
         let query: GetRequest = request(rpc)?;
         if matches!(query.kind, Some(CaptureKind::ArchivedTune)) {
+            let mode = query.fit_mode.unwrap_or_default();
             let Some(index) = self.archived_index.clone() else {
-                return status("unavailable", "Archived fits are not configured");
+                return archived_status(mode, "unavailable", "Archived fits are not configured");
             };
-            let Some(revision) = query.revision else {
-                return status("invalid", "Historical result revision is required");
-            };
+            if query.fit_mode.is_none() && query.revision.is_none() {
+                return archived_status(mode, "invalid", "Historical result revision is required");
+            }
             return self
-                .io(
-                    move || match archived::get(&index, &query.id, Some(&revision)) {
-                        Ok(Some(stored)) => {
-                            let mut metadata =
-                                serde_json::to_value(&stored.entry).map_err(|_| {
-                                    Status::internal("Could not encode historical metadata")
-                                })?;
-                            metadata["status"] = json!("ok");
-                            reply(metadata, stored.record.plot().to_string())
-                        }
-                        Ok(None) => status("expired", "Archived result changed or is unavailable"),
-                        Err(error) => {
-                            eprintln!("Archived tune read: {error:#}");
-                            status("unavailable", "Archived result could not be read")
-                        }
-                    },
-                )
+                .io(move || archived_get(&index, &query.id, query.revision.as_deref(), mode))
                 .await;
         }
         let Some(generation) = query.generation else {
@@ -325,6 +367,15 @@ impl Query for HistoryQuery {
 
     async fn tune_replay_request(&self, rpc: Request<QueryRequest>) -> Reply {
         let query: ReplayRequest = request(rpc)?;
+        if matches!(query.kind, CaptureKind::ArchivedTune)
+            && query.fit_mode == Some(FitMode::PositionOnly)
+        {
+            return archived_status(
+                FitMode::PositionOnly,
+                "unavailable",
+                "Position-only fits have no intensity refit",
+            );
+        }
         let Some(replay) = self.replay.clone() else {
             return status("unavailable", "Spark archive is not configured");
         };
@@ -489,6 +540,7 @@ mod tests {
                     .into_inner();
                 let meta: Value = serde_json::from_str(&page.meta_json)?;
                 assert!(page.result_json.is_empty());
+                assert_eq!(meta["fit_mode"], "beam_verified");
                 assert_eq!(meta["entries"][0]["id"], "spill_101");
                 assert_eq!(meta["matches"], 2);
                 assert_eq!(meta["progress"]["expected"], 5);
@@ -511,6 +563,10 @@ mod tests {
                     .await?
                     .into_inner();
                 let fit: Value = serde_json::from_str(&result.result_json)?;
+                assert_eq!(
+                    serde_json::from_str::<Value>(&result.meta_json)?["fit_mode"],
+                    "beam_verified"
+                );
                 assert_eq!(fit["id"], "spill_101");
                 assert_eq!(fit["V"]["early_trajectory"][30]["q"], 0.67);
                 assert!(fit["V"]["early_trajectory"][31]["q"].is_null());
@@ -534,6 +590,104 @@ mod tests {
                 );
                 Ok(())
             })
+    }
+
+    #[test]
+    fn archived_mode_switch_uses_same_shot_and_keeps_fits_separate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let index = dir.path().join("historical.sqlite");
+        archived::Writer::open(&index)?.import_with_positions(
+            vec![
+                archived::tests::sample(100, 37, 37),
+                archived::tests::sample(101, 16, 16),
+                archived::tests::sample(102, 0, 0),
+            ],
+            vec![
+                archived::tests::position_sample(101, 37, 31),
+                archived::tests::unavailable_position(102),
+            ],
+            Some(4),
+        )?;
+        let service = HistoryQuery {
+            state_dir: dir.path().to_owned(),
+            archived_index: Some(index),
+            replay: None,
+            io_slots: Arc::new(Semaphore::new(1)),
+        };
+        tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+            let list = service.tune_capture_list(rpc(json!({
+                "version":1,"kind":"archived_tune","filter":"vertical","vertical_minimum":31,"fit_mode":"position_only",
+            }))).await?.into_inner();
+            let list: Value = serde_json::from_str(&list.meta_json)?;
+            assert_eq!(list["fit_mode"], "position_only");
+            assert_eq!(list["progress"], json!({"indexed":2,"unavailable":1,"expected":4}));
+            assert_eq!(list["matches"], 1);
+            assert_eq!(list["entries"][0]["id"], "spill_101");
+            assert_eq!(list["entries"][0]["evidence"], "position_only_exploratory");
+
+            let at_shot = |mode: &str, revision: Option<&Value>| {
+                let mut request = json!({
+                    "version":1,"kind":"archived_tune","id":"spill_101","fit_mode":mode,
+                });
+                if let Some(revision) = revision {
+                    request["revision"] = revision.clone();
+                }
+                rpc(request)
+            };
+            let position = service.tune_capture_get(at_shot("position_only", None)).await?.into_inner();
+            let meta: Value = serde_json::from_str(&position.meta_json)?;
+            assert_eq!(meta["status"], "ok");
+            assert_eq!(meta["fit_mode"], "position_only");
+            assert_eq!(meta["refit_available"], false);
+            for (field, value) in list["entries"][0].as_object().unwrap() {
+                assert_eq!(meta[field], *value);
+            }
+            let plot: Value = serde_json::from_str(&position.result_json)?;
+            assert_eq!(plot["early_tune_evidence"], "position_only_exploratory");
+            assert_eq!(plot["V"]["position_quality_reasons"], json!({"weak_peak":6}));
+            let trajectory = plot["V"]["early_trajectory"].as_array().unwrap();
+            assert_eq!(trajectory.len(), 37);
+            assert_eq!(trajectory[30]["q"], 0.67);
+            assert!(trajectory[31]["q"].is_null());
+            assert_eq!(trajectory[31]["reasons"], json!(["position_fit_rejected"]));
+            assert_eq!(trajectory[36]["turn_stop_1"], 993);
+
+            let beam = service.tune_capture_get(at_shot("beam_verified", None)).await?.into_inner();
+            let beam_meta: Value = serde_json::from_str(&beam.meta_json)?;
+            assert_eq!(beam_meta["fit_mode"], "beam_verified");
+            assert_eq!(beam_meta["revision"].as_str().unwrap().len(), 64);
+            assert_eq!(beam_meta["v_accepted"], 16);
+            assert_ne!(beam_meta["revision"], meta["revision"]);
+            let wrong_revision = service.tune_capture_get(at_shot("position_only", Some(&beam_meta["revision"])))
+                .await?.into_inner();
+            let wrong_revision: Value = serde_json::from_str(&wrong_revision.meta_json)?;
+            assert_eq!(wrong_revision["status"], "expired");
+            assert_eq!(wrong_revision["fit_mode"], "position_only");
+
+            for (id, reason) in [("spill_100", Value::Null), ("spill_102", json!("archive_acquisition_mode_unavailable"))] {
+                let unavailable = service.tune_capture_get(rpc(json!({
+                    "version":1,"kind":"archived_tune","id":id,"fit_mode":"position_only",
+                }))).await?.into_inner();
+                assert!(unavailable.result_json.is_empty());
+                let unavailable: Value = serde_json::from_str(&unavailable.meta_json)?;
+                assert_eq!(unavailable["status"], "unavailable");
+                assert_eq!(unavailable["fit_mode"], "position_only");
+                assert_eq!(unavailable["unavailable_reason"], reason);
+            }
+            let old_request = service.tune_capture_get(rpc(json!({
+                "version":1,"kind":"archived_tune","id":"spill_101",
+            }))).await?.into_inner();
+            assert_eq!(serde_json::from_str::<Value>(&old_request.meta_json)?["status"], "invalid");
+
+            let refit = service.tune_replay_request(rpc(json!({
+                "version":1,"kind":"archived_tune","id":"spill_101","fit_mode":"position_only",
+                "revision":meta["revision"],"threshold":200.0,
+            }))).await?.into_inner();
+            let refit: Value = serde_json::from_str(&refit.meta_json)?;
+            assert_eq!(refit["status"], "unavailable");
+            assert_eq!(refit["fit_mode"], "position_only");
+            Ok(())
+        })
     }
 
     #[test]

@@ -294,11 +294,41 @@ despite late vertical beam evidence. A vertical quality rejection
 has a different interpretation from unknown coverage. Always report
 the reference method and evidence with a historical match.
 
-The production backfill on December 3 contained no dual-perfect or V ≥31/37
-matches. The December 2 22:46:07 UTC example showed 37/37 in both planes live.
-Its surviving position archive and 512-turn gate yield H 16/37 and V 16/37
-in the index. The live intensity streams available at backfill began at
-01:28 UTC on December 3, after that shot.
+The production beam-verified backfill on December 3 contained zero dual-perfect
+or V ≥31/37 matches.
+
+### Position-only fit of the December 2 22:46:07 UTC shot
+
+The receipt-verified position waveforms for `spill_1796251567108` passed all
+37 windows in each plane using the production tune-quality cuts and optics.
+This includes all 21 windows per plane outside the recorded beam gate on
+turns 1–512. The gate-backed archive result has H 16/37 and V 16/37. The
+live intensity streams available at backfill began at 01:28 UTC on December
+3, after this shot.
+
+A saved live export contains the original H 37/37 and V 37/37 with paired
+intensity. The archive's 120 BPM stream IDs reproduce the export's acquisition
+ID. The position-only vertical tune agrees with the live fit to floating-point
+precision. The largest horizontal tune difference is `0.0003835` at turn
+761.5.
+
+Position waveforms supply the oscillation used to estimate tune. Intensity
+qualifies the beam signal at individual BPMs and turns, and its recorded
+numeric values allow the threshold to be changed during replay. Report
+position-only fit coverage separately from beam-verified fit coverage. The
+late position-only passes in this comparison are exploratory and the result
+establishes recoverability for this one beam-confirmed shot.
+
+### Historical position-only census
+
+The December 3 census scored all 13,405 verified archives in the frozen
+inventory with the same 37-window grid, production optics, and position-fit
+quality cuts. The earliest and latest captures in that inventory were on
+November 14 and December 2 Central. A total of 1,092 shots (8.15%) passed
+37/37 in both planes. A total of 3,508 (26.17%) passed at least 31/37 in V,
+including the dual-perfect shots. The two-host merge matched every capture
+to its receipt. These are exploratory position-only counts, reported
+separately from beam-verified coverage.
 
 See [DD-028](DESIGN_DECISIONS.md#dd-028--index-early-tune-from-receipt-verified-delivery-ring-archives)
 for the archive retention and private refit choices.

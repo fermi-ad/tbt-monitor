@@ -9,10 +9,10 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{GATE, PROFILE_VERSION, RECORDED, UNAVAILABLE, reference, seed};
+use super::{GATE, Inputs, PROFILE_VERSION, RECORDED, UNAVAILABLE, reference, seed};
 use crate::archive::runtime::digest_json;
 use crate::archive::storage::archive_relative_path;
-use crate::tune::archived::{self, Record, Writer};
+use crate::tune::archived::{self, POSITION_EVIDENCE, PositionRecord, Progress, Record, Writer};
 use crate::tune::{injection, runtime::SourceConfig};
 
 const ARCHIVE_TAIL: &str = ".tar.zst";
@@ -28,6 +28,9 @@ pub struct FitBatchOptions {
     /// New NDJSON file for the single-writer importer.
     #[arg(long)]
     output: PathBuf,
+    /// Derive exploratory position-only fits from verified archives.
+    #[arg(long, conflicts_with_all = ["recent_state_dir", "sources", "recover_exact_intensity"])]
+    position_only: bool,
     /// Earliest archive timestamp to scan, inclusive.
     #[arg(long, default_value_t = 0)]
     from_ms: u64,
@@ -62,6 +65,9 @@ pub struct ImportOptions {
     /// Expected verified receipts across both shards, if known.
     #[arg(long)]
     expected: Option<u64>,
+    /// Import position-only NDJSON after its matching beam references.
+    #[arg(long)]
+    position_only: bool,
     /// One or more completed NDJSON batches.
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
@@ -77,6 +83,22 @@ struct FitProgress {
     unavailable: usize,
     failed: usize,
     last_visited_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FitRecord {
+    Beam(Record),
+    Position(PositionRecord),
+}
+
+impl FitRecord {
+    fn unavailable(&self) -> bool {
+        match self {
+            Self::Beam(record) => record.early_tune_evidence == UNAVAILABLE,
+            Self::Position(record) => record.unavailable_reason.is_some(),
+        }
+    }
 }
 
 fn shard(id: &str) -> u8 {
@@ -155,7 +177,7 @@ fn visit(
     options: &FitBatchOptions,
     recover_from: Option<&SourceConfig>,
     profile_key: &str,
-) -> Result<Option<Record>> {
+) -> Result<Option<FitRecord>> {
     let item = seed::local_item(path)?;
     let receipt = &item.receipt;
     let metadata =
@@ -168,31 +190,44 @@ fn visit(
             && metadata.len() == receipt.bytes,
         "archive path or size disagrees with verified receipt"
     );
-    if let Some(index) = &options.skip_index
-        && let Some(previous) = archived::get(index, &receipt.event_id, None)?
-    {
-        let prior = previous.record;
-        ensure!(
-            prior.archive_sha256 == receipt.sha256
-                && prior.manifest_sha256 == receipt.manifest_sha256,
-            "immutable archive digest disagrees with the existing index"
-        );
-        if prior.profile["batch_profile"] == profile_key
-            && prior.early_tune_evidence != UNAVAILABLE
-            && (options.recent_state_dir.is_none() || prior.early_tune_evidence == RECORDED)
-            && (recover_from.is_none() || prior.early_tune_evidence != GATE)
-        {
+    if let Some(index) = &options.skip_index {
+        let indexed = if options.position_only {
+            archived::position_indexed(
+                index,
+                &receipt.event_id,
+                &receipt.sha256,
+                &receipt.manifest_sha256,
+            )?
+        } else if let Some(previous) = archived::get(index, &receipt.event_id, None)? {
+            let prior = previous.record;
+            ensure!(
+                prior.archive_sha256 == receipt.sha256
+                    && prior.manifest_sha256 == receipt.manifest_sha256,
+                "immutable archive digest disagrees with the existing index"
+            );
+            prior.profile["batch_profile"] == profile_key
+                && prior.early_tune_evidence != UNAVAILABLE
+                && (options.recent_state_dir.is_none() || prior.early_tune_evidence == RECORDED)
+                && (recover_from.is_none() || prior.early_tune_evidence != GATE)
+        } else {
+            false
+        };
+        if indexed {
             return Ok(None);
         }
     }
+    let inputs = Inputs::verified(path, receipt)?;
+    if options.position_only {
+        return Ok(Some(FitRecord::Position(inputs.position_record(receipt)?)));
+    }
     reference(
-        path,
+        inputs,
         receipt,
         options.recent_state_dir.as_deref(),
         recover_from,
         profile_key,
     )
-    .map(Some)
+    .map(|record| Some(FitRecord::Beam(record)))
 }
 
 pub fn fit_batch(options: FitBatchOptions) -> Result<()> {
@@ -241,7 +276,7 @@ pub fn fit_batch(options: FitBatchOptions) -> Result<()> {
                 serde_json::to_writer(&mut out, &record)?;
                 writeln!(out)?;
                 progress.derived += 1;
-                if record.early_tune_evidence == UNAVAILABLE {
+                if record.unavailable() {
                     progress.unavailable += 1;
                 }
             }
@@ -269,7 +304,7 @@ pub fn fit_batch(options: FitBatchOptions) -> Result<()> {
     Ok(())
 }
 
-fn read_batch_record(input: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<Record>> {
+fn read_batch_line<'a>(input: &mut dyn BufRead, line: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>> {
     line.clear();
     let size = input
         .take((MAX_RECORD_BYTES + 1) as u64)
@@ -281,45 +316,38 @@ fn read_batch_record(input: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Opt
         size <= MAX_RECORD_BYTES,
         "archive reference line exceeds byte limit"
     );
-    let record: Record = serde_json::from_slice(line)?;
-    ensure!(
-        record.profile["kind"] == "archive_reference",
-        "batch requires a saved archive reference"
-    );
-    Ok(Some(record))
+    Ok(Some(line))
 }
 
 pub fn import(options: ImportOptions) -> Result<()> {
     let mut writer = Writer::open(&options.index)?;
-    let mut buffered = Vec::with_capacity(IMPORT_BATCH_ROWS);
-    let mut line = Vec::new();
-    let mut rows = 0;
-    for path in &options.inputs {
-        if path == OsStr::new("-") {
-            feed(
-                &mut std::io::stdin().lock(),
-                &mut writer,
-                &mut buffered,
-                &mut line,
-                options.expected,
-                &mut rows,
-            )?;
-        } else {
-            let mut input = BufReader::new(
-                File::open(path).with_context(|| format!("open {}", path.display()))?,
-            );
-            feed(
-                &mut input,
-                &mut writer,
-                &mut buffered,
-                &mut line,
-                options.expected,
-                &mut rows,
-            )
-            .with_context(|| format!("import {}", path.display()))?;
-        }
-    }
-    let progress = writer.import(buffered, options.expected)?;
+    let (rows, progress) = if options.position_only {
+        import_batches(
+            &options.inputs,
+            |line| {
+                let record: PositionRecord = serde_json::from_slice(line)?;
+                ensure!(
+                    record.kind == POSITION_EVIDENCE,
+                    "batch requires a position-only archive result"
+                );
+                Ok(record)
+            },
+            |positions| writer.import_with_positions(vec![], positions, options.expected),
+        )?
+    } else {
+        import_batches(
+            &options.inputs,
+            |line| {
+                let record: Record = serde_json::from_slice(line)?;
+                ensure!(
+                    record.profile["kind"] == "archive_reference",
+                    "batch requires a saved archive reference"
+                );
+                Ok(record)
+            },
+            |records| writer.import(records, options.expected),
+        )?
+    };
     println!(
         "{}",
         json!({
@@ -332,26 +360,38 @@ pub fn import(options: ImportOptions) -> Result<()> {
     Ok(())
 }
 
-fn feed(
-    input: &mut impl BufRead,
-    writer: &mut Writer,
-    buffered: &mut Vec<Record>,
-    line: &mut Vec<u8>,
-    expected: Option<u64>,
-    rows: &mut usize,
-) -> Result<()> {
-    while let Some(record) =
-        read_batch_record(input, line).with_context(|| format!("input row {}", *rows + 1))?
-    {
-        *rows += 1;
-        buffered.push(record);
-        if buffered.len() == IMPORT_BATCH_ROWS {
-            writer
-                .import(std::mem::take(buffered), expected)
-                .with_context(|| format!("import through input row {rows}"))?;
+fn import_batches<T>(
+    inputs: &[PathBuf],
+    decode: impl Fn(&[u8]) -> Result<T>,
+    mut commit: impl FnMut(Vec<T>) -> Result<Progress>,
+) -> Result<(usize, Progress)> {
+    let mut buffered = Vec::with_capacity(IMPORT_BATCH_ROWS);
+    let mut line = Vec::new();
+    let mut rows = 0;
+    let mut feed = |input: &mut dyn BufRead| -> Result<()> {
+        while let Some(raw) =
+            read_batch_line(input, &mut line).with_context(|| format!("input row {}", rows + 1))?
+        {
+            rows += 1;
+            buffered.push(decode(raw).with_context(|| format!("input row {rows}"))?);
+            if buffered.len() == IMPORT_BATCH_ROWS {
+                commit(std::mem::take(&mut buffered))
+                    .with_context(|| format!("import through input row {rows}"))?;
+            }
+        }
+        Ok(())
+    };
+    for path in inputs {
+        if path == OsStr::new("-") {
+            feed(&mut std::io::stdin().lock())?;
+        } else {
+            let mut input = BufReader::new(
+                File::open(path).with_context(|| format!("open {}", path.display()))?,
+            );
+            feed(&mut input).with_context(|| format!("import {}", path.display()))?;
         }
     }
-    Ok(())
+    Ok((rows, commit(buffered)?))
 }
 
 #[cfg(test)]
@@ -389,7 +429,7 @@ mod tests {
     fn importer_bounds_each_line_before_parsing() {
         let mut line = Vec::new();
         let mut oversized = Cursor::new(vec![b'x'; MAX_RECORD_BYTES * 2]);
-        assert!(read_batch_record(&mut oversized, &mut line).is_err());
+        assert!(read_batch_line(&mut oversized, &mut line).is_err());
         assert_eq!(oversized.position(), MAX_RECORD_BYTES as u64 + 1);
     }
 }

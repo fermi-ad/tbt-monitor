@@ -961,6 +961,10 @@ Tradeoffs:
 - A dual-plane flag requires all 37 scheduled fits in each plane. The
   default vertical search cutoff is 31 accepted fits and is a personal
   display setting. Keep quality rejections distinct from missing coverage.
+- Attach the exploratory position-only fit to its verified capture ID.
+  This fit evaluates position quality across the full grid using the same
+  optics and numerical cuts. In Archived fits, the selected mode governs
+  both the displayed trajectory and the accepted counts used for navigation.
 
 See the [archive runbook](CONTINUOUS_ARCHIVE.md) and
 [history interface](TUNE_HISTORY.md) for compatibility and rollout.

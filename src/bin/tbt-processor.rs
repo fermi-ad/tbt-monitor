@@ -83,11 +83,11 @@ enum Command {
     RecentSeed(tbt_monitor::tune::replay::seed::SeedOptions),
     /// Print one Recent injections page from a local history database (read-only).
     RecentQuery(RecentQuery),
-    /// Derive one shard of saved early-tune references from local verified archives.
+    /// Derive one shard of early-tune fits from local verified archives.
     ArchivedFitBatch(tbt_monitor::tune::replay::historical::FitBatchOptions),
     /// Import archive fit batches into a dedicated history index.
     ArchivedImport(tbt_monitor::tune::replay::historical::ImportOptions),
-    /// Reconcile verified offload receipts with the dedicated archive fit index.
+    /// Reconcile verified offload receipts with the beam and position fit index.
     ArchivedSync(tbt_monitor::tune::replay::historical::SyncOptions),
     /// Run the position replay job prepared by the query sidecar.
     #[command(hide = true)]

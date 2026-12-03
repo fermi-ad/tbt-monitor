@@ -118,23 +118,32 @@ In **Tune/turn** at **2–1,000**, open **Archived fits**. Press **g** to find
 shots with 37 accepted fits in each plane, or **v** for shots meeting the
 personal vertical minimum. The default is 31. **Shift+V** edits it and
 **Ctrl+S** saves it. The controls step toward older matching shots. **Live**
-or **End** restores the rolling view. **Refit** uses a private intensity
-threshold on a selected archive with usable numeric prefixes. **Indexed**
-restores the reference.
+or **End** restores the rolling view.
+
+Use **i** or click **Beam verified** or **Position only** to switch the fit
+mode for the selected capture. Each mode uses its own accepted counts and
+quality rejections for **g** and **v**. Beam verified is the default. Position
+only applies the position-fit quality cuts across all 37 windows, including
+those outside the saved beam gate. Those fits are exploratory. **Refit** in
+Beam verified uses a private intensity threshold when the archive retains
+usable numeric prefixes. **Indexed** restores the reference.
 
 Archived fits use the same IOC endpoints and version-1 JSON envelope. The
 following request variants use `kind: "archived_tune"`.
 
 | IOC endpoint | Additional request fields | Reply |
 | --- | --- | --- |
-| `DR:TUNE_CAPTURE_LIST_RPC` | `filter` (`both` or `vertical`), `vertical_minimum` (1–37), `limit` (1–50), optional `before` cursor or `before_ms` | Metadata rows, progress, and exclusive `next` cursor |
-| `DR:TUNE_CAPTURE_GET_RPC` | Archive `id` and opaque reference `revision` from the list | Indexed trajectory and analysis provenance |
+| `DR:TUNE_CAPTURE_LIST_RPC` | `filter` (`both` or `vertical`), `vertical_minimum` (1–37), `limit` (1–50), optional `before` cursor or `before_ms`, optional `fit_mode` | Metadata rows, progress, and exclusive `next` cursor |
+| `DR:TUNE_CAPTURE_GET_RPC` | Archive `id` and opaque reference `revision` from the list, optional `fit_mode`. To switch modes for one shot, send its `id` and explicit `fit_mode`. | Indexed trajectory and analysis provenance |
 | `DR:TUNE_REPLAY_REQUEST_RPC` | Archive `id`, `revision`, and finite nonnegative `threshold` in raw counts | Private replay token |
 | `DR:TUNE_REPLAY_GET_RPC` | Replay `token` | Pending status or private trajectory |
 
 List entries include the archive timestamp, accepted H/V counts, evidence,
 and whether numeric data can support a refit. Results carry each scheduled
 window's accepted tune and rejection reasons. Unknown coverage remains a gap.
+An omitted `fit_mode` selects `beam_verified`. The IOC echoes the selected
+mode on archived list and result replies. A `position_only` result carries
+its position-fit rejection totals separately from the saved beam gate.
 The saved-capture RPCs and Recent injections share these endpoints with the
 archive variants and keep their current request and reply shapes.
 
@@ -154,7 +163,18 @@ tbt-processor archived-fit-batch --archive-root "$VERIFIED_ARCHIVE_ROOT" \
 
 # one importer for both completed batches
 tbt-processor archived-import --index "$INDEX" "$SPARK_BATCH" "$ISKRA_BATCH"
+
+# Attach verified position-only batches to the same capture IDs
+tbt-processor archived-import --position-only --index "$INDEX" \
+  --expected "$VERIFIED_COUNT" "$SPARK_POSITION_BATCH" "$ISKRA_POSITION_BATCH"
 ```
+
+Use `archived-fit-batch --position-only` to produce position-only batches.
+The importer matches each row to the indexed archive by ID, time, and both
+receipt digests. The incremental writer derives both results from one verified
+archive read. When adding the position-only index to an existing deployment,
+catch up any receipts newer than the seed while preserving the standing sync
+checkpoint.
 
 Pass `--recent-state-dir` with a consistent copy of the Recent database
 when exact recorded trajectories are available. An authorized source-network

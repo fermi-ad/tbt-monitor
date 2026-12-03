@@ -1,4 +1,4 @@
-//! Derivation of saved archive references and isolated raw-prefix refits.
+//! Derivation of saved archive references, position fits and isolated raw-prefix refits.
 
 mod batch;
 mod sync;
@@ -14,7 +14,7 @@ use super::seed::{self, ArchiveIntensity, VerifiedPrefixes};
 use super::{PositionManifest, Receipt, archive_time, exact_pairs};
 use crate::archive::gate::{BeamEvidence, EarlyIntensityEvidence, GATE_VERSION};
 use crate::archive::storage::early_intensity_evidence;
-use crate::tune::archived::Record;
+use crate::tune::archived::{POSITION_EVIDENCE, PositionRecord, Record};
 use crate::tune::injection;
 use crate::tune::runtime::SourceConfig;
 use crate::tune::{InjectionModes, SourceProvenance, SpillInput, TraceInput, recent};
@@ -53,6 +53,17 @@ struct NumericMember {
 }
 
 impl Inputs {
+    fn verified(path: &Path, receipt: &Receipt) -> Result<Self> {
+        let prefixes = seed::verified_prefixes(
+            path,
+            receipt.target_ms,
+            &receipt.sha256,
+            &receipt.manifest_sha256,
+            Some(receipt),
+        )?;
+        Self::new(prefixes, &receipt.event_id)
+    }
+
     fn new(prefixes: VerifiedPrefixes, id: &str) -> Result<Self> {
         let VerifiedPrefixes {
             manifest,
@@ -194,6 +205,40 @@ impl Inputs {
         Ok(Some(BeamEvidence::deserialize(gate)?))
     }
 
+    fn position_record(&self, receipt: &Receipt) -> Result<PositionRecord> {
+        let gate = self.gate()?;
+        let mut record = PositionRecord {
+            kind: POSITION_EVIDENCE.into(),
+            id: receipt.event_id.clone(),
+            source_time_ms: receipt.target_ms,
+            archive_sha256: receipt.sha256.clone(),
+            manifest_sha256: receipt.manifest_sha256.clone(),
+            archive_schema: self.manifest["schema_version"]
+                .as_u64()
+                .context("archive schema")?,
+            algorithm: injection::EARLY_TUNE_ALGORITHM.into(),
+            optics_sha256: injection::OPTICS_TABLE_SHA256.into(),
+            gate_first_turn: gate
+                .as_ref()
+                .and_then(|gate| gate.window_start)
+                .map(|turn| turn + 1),
+            gate_last_turn: gate.as_ref().and_then(|gate| gate.window_end),
+            h: None,
+            v: None,
+            unavailable_reason: None,
+        };
+        if self.waveform.injection_modes.is_none() {
+            record.unavailable_reason = Some("archive_acquisition_mode_unavailable".into());
+        } else if let Some(gate) = &gate {
+            let [h, v] = injection::position_only_archive(&self.waveform, gate)?;
+            record.h = Some(h);
+            record.v = Some(v);
+        } else {
+            record.unavailable_reason = Some("archive_beam_gate_unavailable".into());
+        }
+        Ok(record)
+    }
+
     fn set_paired_sources(&mut self, intensity: &ArchiveIntensity) {
         for (trace, source) in self.waveform.traces.iter_mut().zip(&mut self.sources) {
             if let Some(proof) = intensity.source(&trace.id, &trace.source_stream_id) {
@@ -239,20 +284,12 @@ fn decode_samples(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn reference(
-    path: &Path,
+    mut inputs: Inputs,
     receipt: &Receipt,
     recent_state: Option<&Path>,
     recover_from: Option<&SourceConfig>,
     profile_key: &str,
 ) -> Result<Record> {
-    let prefixes = seed::verified_prefixes(
-        path,
-        receipt.target_ms,
-        &receipt.sha256,
-        &receipt.manifest_sha256,
-        Some(receipt),
-    )?;
-    let mut inputs = Inputs::new(prefixes, &receipt.event_id)?;
     let recorded = recent_state
         .map(|state| recent::recorded_early(state, &receipt.event_id, &inputs.sources))
         .transpose()?

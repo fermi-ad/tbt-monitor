@@ -14,7 +14,7 @@ use clap::Args;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use super::{batch::profile_key, reference};
+use super::{Inputs, batch::profile_key, reference};
 use crate::archive::storage::Catalog;
 use crate::tune::{
     archived::{self, Writer},
@@ -140,16 +140,18 @@ fn confirmed_receipt(catalog: &Catalog, id: &str, pending: &Pending) -> Result<R
     Ok(receipt)
 }
 
-fn check_indexed(index: &Path, id: &str, receipt: &Receipt) -> Result<bool> {
-    let Some(stored) = archived::get(index, id, None)? else {
-        return Ok(false);
-    };
-    ensure!(
-        stored.record.archive_sha256 == receipt.sha256
-            && stored.record.manifest_sha256 == receipt.manifest_sha256,
-        "verified offload receipt disagrees with indexed archive digests"
-    );
-    Ok(true)
+fn check_indexed(index: &Path, id: &str, receipt: &Receipt) -> Result<(bool, bool)> {
+    let beam = archived::get(index, id, None)?;
+    if let Some(stored) = &beam {
+        ensure!(
+            stored.record.archive_sha256 == receipt.sha256
+                && stored.record.manifest_sha256 == receipt.manifest_sha256,
+            "verified offload receipt disagrees with indexed archive digests"
+        );
+    }
+    let position =
+        archived::position_indexed(index, id, &receipt.sha256, &receipt.manifest_sha256)?;
+    Ok((beam.is_some(), position))
 }
 
 fn discover(
@@ -190,7 +192,7 @@ fn discover(
         // normal retry path reports it without blocking subsequent receipts.
         if confirmed_receipt(catalog, &record.event_id, &pending)
             .and_then(|receipt| check_indexed(index, &record.event_id, &receipt))
-            .unwrap_or(false)
+            .is_ok_and(|(beam, position)| beam && position)
         {
             report.already_indexed += 1;
         } else {
@@ -288,7 +290,8 @@ pub fn run(options: SyncOptions) -> Result<()> {
             let expected = catalog.summary()?["verified_count"].as_u64();
             pass(&options, &catalog, &mut checkpoint, now_ms(), |id, job| {
                 let receipt = confirmed_receipt(&catalog, id, job)?;
-                if check_indexed(&options.index, id, &receipt)? {
+                let (beam_indexed, position_indexed) = check_indexed(&options.index, id, &receipt)?;
+                if beam_indexed && position_indexed {
                     return Ok(false);
                 }
                 let work = tempfile::Builder::new()
@@ -296,14 +299,24 @@ pub fn run(options: SyncOptions) -> Result<()> {
                     .tempdir_in(&replay.work_dir)?;
                 let archive_path = work.path().join(format!("{id}.tar.zst"));
                 retrieve_archive(&replay, &receipt, &archive_path, Instant::now() + DEADLINE)?;
-                let record = reference(
-                    &archive_path,
-                    &receipt,
-                    options.recent_state_dir.as_deref(),
-                    None,
-                    &profile,
-                )?;
-                writer.import(vec![record], expected)?;
+                let inputs = Inputs::verified(&archive_path, &receipt)?;
+                let positions = if position_indexed {
+                    Vec::new()
+                } else {
+                    vec![inputs.position_record(&receipt)?]
+                };
+                let records = if beam_indexed {
+                    Vec::new()
+                } else {
+                    vec![reference(
+                        inputs,
+                        &receipt,
+                        options.recent_state_dir.as_deref(),
+                        None,
+                        &profile,
+                    )?]
+                };
+                writer.import_with_positions(records, positions, expected)?;
                 Ok(true)
             })
         })();
@@ -329,7 +342,10 @@ pub fn run(options: SyncOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tune::archived::tests::sample;
+    use crate::tune::{
+        archived::{POSITION_EVIDENCE, PositionRecord, Record, tests::sample},
+        injection::{EARLY_TUNE_ALGORITHM, OPTICS_TABLE_SHA256},
+    };
     use rusqlite::{Connection, params};
     use serde_json::json;
 
@@ -366,6 +382,31 @@ mod tests {
         Ok(())
     }
 
+    fn unavailable_position(beam: &Record) -> PositionRecord {
+        PositionRecord {
+            kind: POSITION_EVIDENCE.into(),
+            id: beam.id.clone(),
+            source_time_ms: beam.source_time_ms,
+            archive_sha256: beam.archive_sha256.clone(),
+            manifest_sha256: beam.manifest_sha256.clone(),
+            archive_schema: 1,
+            algorithm: EARLY_TUNE_ALGORITHM.into(),
+            optics_sha256: OPTICS_TABLE_SHA256.into(),
+            gate_first_turn: Some(1),
+            gate_last_turn: Some(512),
+            h: None,
+            v: None,
+            unavailable_reason: Some("archive_acquisition_mode_unavailable".into()),
+        }
+    }
+
+    fn import_pair(writer: &mut Writer, ms: u64, expected: u64) -> Result<()> {
+        let beam = sample(ms, 37, 37);
+        let position = unavailable_position(&beam);
+        writer.import_with_positions(vec![beam], vec![position], Some(expected))?;
+        Ok(())
+    }
+
     #[test]
     fn sync_resumes_failed_receipts_and_adopts_imports_by_verified_identity() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -398,7 +439,8 @@ mod tests {
             [(100, 14), (101, 16)]
         );
         let mut writer = Writer::open(&options.index)?;
-        writer.import(vec![sample(13, 37, 37)], Some(4))?;
+        import_pair(&mut writer, 13, 4)?;
+        writer.import(vec![sample(16, 37, 37)], Some(4))?;
         let mut checkpoint = Checkpoint::load(&options)?;
         let first = pass(&options, &catalog, &mut checkpoint, now_ms(), |id, job| {
             let durable = Checkpoint::load(&options)?;
@@ -407,7 +449,13 @@ mod tests {
                 anyhow::bail!("temporary archive read error");
             }
             assert_eq!(id, "spill_16");
-            writer.import(vec![sample(16, 37, 37)], Some(4))?;
+            let receipt = confirmed_receipt(&catalog, id, job)?;
+            assert_eq!(check_indexed(&options.index, id, &receipt)?, (true, false));
+            writer.import_with_positions(
+                vec![],
+                vec![unavailable_position(&sample(16, 37, 37))],
+                Some(4),
+            )?;
             Ok(true)
         })?;
         assert_eq!(
@@ -418,16 +466,16 @@ mod tests {
         let mut checkpoint = Checkpoint::load(&options)?;
         let due = checkpoint.pending["spill_14"].retry_after_ms;
         // A crash after the index commit can leave the receipt queued. It is adopted on resume.
-        writer.import(vec![sample(14, 37, 37)], Some(4))?;
+        import_pair(&mut writer, 14, 4)?;
         // The older acquisition offloads late, with a transfer timestamp in the overlap.
         catalog_row(&fixture, 11, Some(100))?;
         let resumed = pass(&options, &catalog, &mut checkpoint, due, |id, job| {
             let receipt = confirmed_receipt(&catalog, id, job)?;
-            if check_indexed(&options.index, id, &receipt)? {
+            if check_indexed(&options.index, id, &receipt)? == (true, true) {
                 return Ok(false);
             }
             assert_eq!(id, "spill_11");
-            writer.import(vec![sample(11, 37, 37)], Some(5))?;
+            import_pair(&mut writer, 11, 5)?;
             Ok(true)
         })?;
         assert_eq!(

@@ -11,6 +11,7 @@ use rustfft::{Fft, FftPlanner, num_complex::Complex64};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::archived::{FIT_COUNT, PositionPlane};
 use super::redis_io::stream_id;
 use super::types::{InjectionModes, SpillInput, TraceInput};
 use crate::archive::gate::{
@@ -235,6 +236,57 @@ pub fn early_trajectory_archive(
     evidence: &BeamEvidence,
 ) -> EarlyTuneTrajectory {
     early_trajectory_with(input, Evidence::Archive(evidence), site_optics())
+}
+
+/// Score the archived position windows after the caller verifies acquisition modes.
+/// Keep the original beam gate as separate coverage evidence for the same fits.
+pub(super) fn position_only_archive(
+    input: &SpillInput,
+    gate: &BeamEvidence,
+) -> anyhow::Result<[PositionPlane; 2]> {
+    let optics = site_optics().map_err(|reason| anyhow::anyhow!(reason))?;
+    Ok(position_only_with(input, gate, optics))
+}
+
+fn position_only_with(
+    input: &SpillInput,
+    gate: &BeamEvidence,
+    optics: &Optics,
+) -> [PositionPlane; 2] {
+    PLANES.map(|(plane, band)| {
+        let fit = window_fitter(
+            input,
+            Evidence::Archive(gate),
+            Ok(optics),
+            plane,
+            band,
+            true,
+        );
+        let mut q = Vec::with_capacity(FIT_COUNT);
+        let mut accepted_inside_gate = 0;
+        let mut quality_reasons = BTreeMap::new();
+        for window in (EARLY_START..=EARLY_TUNE_MAX_TURN - LENGTH)
+            .step_by(EARLY_TUNE_STEP_TURNS)
+            .map(fit)
+        {
+            let mut passed = window.numerical_passed;
+            for reason in window.reasons {
+                if reason != ARCHIVE_COVERAGE_GAP {
+                    passed = false;
+                    *quality_reasons.entry(reason).or_default() += 1;
+                }
+            }
+            accepted_inside_gate += usize::from(window.q.is_some());
+            q.push(window.candidate_q.filter(|_| passed));
+        }
+        PositionPlane {
+            accepted: q.iter().flatten().count(),
+            scheduled: q.len(),
+            accepted_inside_gate,
+            q,
+            quality_reasons,
+        }
+    })
 }
 
 pub(super) fn early_trajectory_archive_paired(

@@ -1,5 +1,5 @@
 //! Filtered permanent tune history and private refits, through the existing IOC RPCs.
-use super::{rpc, Shot, TuneFlag, TurnRange, FULL_TUNE_FIT_COUNT};
+use super::{rpc, FitMode, Plane, Shot, TuneFlag, TurnRange, FULL_TUNE_FIT_COUNT};
 use crossbeam_channel::{Receiver, TryRecvError};
 use epics_client::{data::PvData, pva::PvaError};
 use pv_registry::Handle;
@@ -11,6 +11,8 @@ const PAGE_SIZE: usize = 25;
 const RPC_TIMEOUT: Duration = Duration::from_secs(4);
 const RETRY_SECONDS: f64 = 2.0;
 const REFIT_SECONDS: f64 = 120.0;
+const POSITION_EVIDENCE: &str = "position_only_exploratory";
+const POSITION_UNSUPPORTED: &str = "Position only is unavailable on this IOC";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Entry {
@@ -31,34 +33,78 @@ impl Entry {
         }
     }
 
-    fn matches(&self, filter: TuneFlag, minimum: usize) -> bool {
+    fn valid_for(&self, mode: FitMode) -> bool {
         self.source_time_ms != 0
             && !self.id.is_empty()
             && !self.revision.is_empty()
             && self.h_accepted <= FULL_TUNE_FIT_COUNT
             && self.v_accepted <= FULL_TUNE_FIT_COUNT
-            && match filter {
-                TuneFlag::Both => [self.h_accepted, self.v_accepted] == [FULL_TUNE_FIT_COUNT; 2],
-                TuneFlag::Vertical => self.v_accepted >= minimum,
+            && match mode {
+                FitMode::BeamVerified => self.evidence != POSITION_EVIDENCE,
+                FitMode::PositionOnly => {
+                    self.evidence == POSITION_EVIDENCE && !self.refit_available
+                }
             }
     }
 
-    fn decode_shot(&self, raw: &str) -> Result<Shot, String> {
+    fn matches(&self, filter: TuneFlag, minimum: usize) -> bool {
+        match filter {
+            TuneFlag::Both => [self.h_accepted, self.v_accepted] == [FULL_TUNE_FIT_COUNT; 2],
+            TuneFlag::Vertical => self.v_accepted >= minimum,
+        }
+    }
+
+    fn decode_shot(&self, raw: &str, mode: FitMode) -> Result<Shot, String> {
         let shot: Shot =
             serde_json::from_str(raw).map_err(|e| format!("Invalid tune fits: {e}"))?;
         if shot.id != self.id || shot.source_time_ms != self.source_time_ms {
             return Err("Received fits for a different archive".into());
         }
-        shot.h.validate_fit_windows()?;
-        shot.v.validate_fit_windows()?;
+        let position_evidence = shot.early_tune_evidence.as_deref() == Some(POSITION_EVIDENCE);
+        if position_evidence != (mode == FitMode::PositionOnly) {
+            return Err("Archived-fit evidence did not match the requested mode".into());
+        }
+        for plane in [&shot.h, &shot.v] {
+            plane.validate_fit_windows()?;
+            if mode == FitMode::PositionOnly {
+                validate_position_fits(plane)?;
+            }
+        }
         Ok(shot)
     }
+}
+
+fn accepted_count(plane: &Plane) -> usize {
+    TurnRange::FIRST_1000
+        .fits()
+        .filter(|&window| plane.fitted_q(window).is_some())
+        .count()
+}
+
+fn validate_position_fits(plane: &Plane) -> Result<(), String> {
+    let accepted = accepted_count(plane);
+    let rejected = plane
+        .early_trajectory
+        .iter()
+        .filter(|point| point.q.is_none() && point.reasons == ["position_fit_rejected"])
+        .count();
+    if accepted + rejected != FULL_TUNE_FIT_COUNT
+        || plane
+            .position_quality_reasons
+            .values()
+            .any(|&count| count > rejected)
+        || plane.position_quality_reasons.values().sum::<usize>() < rejected
+    {
+        return Err("Invalid position fit windows or rejection counts".into());
+    }
+    Ok(())
 }
 
 pub struct Selection {
     pub entry: Entry,
     indexed: Shot,
     private: Option<(f64, Shot)>,
+    revision_validated: bool,
 }
 
 impl Selection {
@@ -89,6 +135,8 @@ struct Meta {
     next: Option<rpc::Cursor>,
     progress: Option<Progress>,
     token: Option<String>,
+    fit_mode: Option<FitMode>,
+    unavailable_reason: Option<String>,
     #[serde(flatten)]
     entry_fields: Map<String, Value>,
 }
@@ -97,6 +145,7 @@ struct Meta {
 enum Request {
     List(Option<rpc::Cursor>),
     Get(Entry),
+    GetCurrent(rpc::Cursor),
     Refit {
         entry: Entry,
         threshold: f64,
@@ -109,8 +158,12 @@ enum Request {
 }
 
 impl Request {
-    fn is_navigation(&self) -> bool {
+    fn is_paging(&self) -> bool {
         matches!(self, Self::List(_) | Self::Get(_))
+    }
+
+    fn is_archive_read(&self) -> bool {
+        self.is_paging() || matches!(self, Self::GetCurrent(_))
     }
 
     fn expired(&self, now: f64) -> bool {
@@ -128,11 +181,15 @@ struct Pending {
 }
 
 pub struct ArchivedFits {
+    pub mode: FitMode,
     pub filter: TuneFlag,
     pub selection: Option<Selection>,
     pub progress: Option<Progress>,
     pub message: Option<String>,
     minimum: usize,
+    legacy_modes: bool,
+    anchor: Option<rpc::Cursor>,
+    beam_fallback: Option<Selection>,
     rows: VecDeque<Entry>,
     cursor: Option<rpc::Cursor>,
     epoch: u64,
@@ -143,11 +200,15 @@ pub struct ArchivedFits {
 impl ArchivedFits {
     pub fn new(minimum: usize) -> Self {
         Self {
+            mode: FitMode::BeamVerified,
             filter: TuneFlag::Vertical,
             selection: None,
             progress: None,
             message: Some("Loading newest matching archive…".into()),
             minimum,
+            legacy_modes: false,
+            anchor: None,
+            beam_fallback: None,
             rows: VecDeque::new(),
             cursor: None,
             epoch: 0,
@@ -173,20 +234,56 @@ impl ArchivedFits {
         self.queued = None;
     }
 
-    pub fn advance(&mut self, filter: TuneFlag, minimum: usize) {
-        let query_changed =
-            self.filter != filter || (filter == TuneFlag::Vertical && self.minimum != minimum);
-        if !query_changed && self.current_request().is_some_and(Request::is_navigation) {
+    pub fn anchor(&self) -> Option<&rpc::Cursor> {
+        self.anchor.as_ref()
+    }
+
+    pub fn set_mode(&mut self, mode: FitMode, minimum: usize) {
+        if self.mode == mode {
+            return;
+        }
+        if mode == FitMode::PositionOnly && self.legacy_modes {
+            self.restore();
+            self.message = Some(POSITION_UNSUPPORTED.into());
             return;
         }
         self.invalidate();
+        let previous = self.selection.take();
+        self.beam_fallback = if mode == FitMode::PositionOnly {
+            previous
+                .filter(|selection| selection.revision_validated)
+                .map(|mut selection| {
+                    selection.private = None;
+                    selection
+                })
+        } else {
+            None
+        };
+        self.mode = mode;
+        self.minimum = minimum;
+        self.rows.clear();
+        self.progress = None;
+        self.cursor = self.anchor.clone();
+        let request = self
+            .anchor
+            .clone()
+            .map_or(Request::List(None), Request::GetCurrent);
+        self.queued = Some((0.0, request));
+        self.message = Some(format!("Loading {} fits…", mode.label()));
+    }
+
+    pub fn advance(&mut self, filter: TuneFlag, minimum: usize) {
+        let query_changed =
+            self.filter != filter || (filter == TuneFlag::Vertical && self.minimum != minimum);
+        if !query_changed && self.current_request().is_some_and(Request::is_paging) {
+            return;
+        }
+        self.invalidate();
+        self.beam_fallback = None;
         self.filter = filter;
         self.minimum = minimum;
         if query_changed {
-            self.cursor = self
-                .selection
-                .as_ref()
-                .map(|selected| selected.entry.cursor());
+            self.cursor = self.anchor.clone();
             self.rows.clear();
         }
         self.queue_next();
@@ -206,7 +303,8 @@ impl ArchivedFits {
     }
 
     pub fn can_refit(&self) -> bool {
-        self.current_request().is_none()
+        self.mode == FitMode::BeamVerified
+            && self.current_request().is_none()
             && self
                 .selection
                 .as_ref()
@@ -214,12 +312,14 @@ impl ArchivedFits {
     }
 
     pub fn can_restore(&self) -> bool {
-        self.current_request()
-            .is_some_and(|request| !request.is_navigation())
-            || self
-                .selection
-                .as_ref()
-                .is_some_and(|selected| selected.private.is_some())
+        self.mode == FitMode::BeamVerified
+            && (self
+                .current_request()
+                .is_some_and(|request| !request.is_archive_read())
+                || self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selected| selected.private.is_some()))
     }
 
     pub fn refit(&mut self, threshold: f64) {
@@ -234,7 +334,7 @@ impl ArchivedFits {
     pub fn restore(&mut self) {
         if self
             .current_request()
-            .is_some_and(|request| !request.is_navigation())
+            .is_some_and(|request| !request.is_archive_read())
         {
             self.invalidate();
         }
@@ -253,7 +353,7 @@ impl ArchivedFits {
                     TuneFlag::Both => "both",
                     TuneFlag::Vertical => "vertical",
                 };
-                let mut args = json!({"kind":"archived_tune", "filter":filter,
+                let mut args = json!({"kind":"archived_tune", "fit_mode":self.mode, "filter":filter,
                     "vertical_minimum":self.minimum, "limit":PAGE_SIZE});
                 if let Some(cursor) = before {
                     args["before"] = json!(cursor);
@@ -262,7 +362,11 @@ impl ArchivedFits {
             }
             Request::Get(entry) => (
                 rpc::GET,
-                json!({"kind":"archived_tune", "id":entry.id, "revision":entry.revision}),
+                json!({"kind":"archived_tune", "fit_mode":self.mode, "id":entry.id, "revision":entry.revision}),
+            ),
+            Request::GetCurrent(anchor) => (
+                rpc::GET,
+                json!({"kind":"archived_tune", "fit_mode":self.mode, "id":anchor.id}),
             ),
             Request::Refit { entry, threshold } => (
                 rpc::REPLAY,
@@ -283,7 +387,8 @@ impl ArchivedFits {
         let mut previous = before.clone();
         for entry in &entries {
             let cursor = entry.cursor();
-            if !entry.matches(self.filter, self.minimum)
+            if !entry.valid_for(self.mode)
+                || !entry.matches(self.filter, self.minimum)
                 || previous.as_ref().is_some_and(|p| cursor >= *p)
             {
                 return Err(
@@ -300,6 +405,7 @@ impl ArchivedFits {
         }) {
             return Err("Archived-fit catalog cursor did not advance".into());
         }
+        self.legacy_modes = meta.fit_mode.is_none();
         self.progress = Some(progress);
         self.cursor = meta.next.or(previous);
         self.rows = entries.into();
@@ -318,30 +424,40 @@ impl ArchivedFits {
         Ok(())
     }
 
-    fn receive_get(&mut self, meta: Meta, requested: Entry, raw: &str) -> Result<(), String> {
+    fn receive_get(
+        &mut self,
+        meta: Meta,
+        anchor: &rpc::Cursor,
+        exact: Option<&Entry>,
+        raw: &str,
+    ) -> Result<(), String> {
         let entry: Entry = serde_json::from_value(Value::Object(meta.entry_fields))
             .map_err(|e| format!("Invalid archived-fit metadata: {e}"))?;
-        if entry.revision != requested.revision || entry.cursor() != requested.cursor() {
+        if entry.cursor() != *anchor
+            || !entry.valid_for(self.mode)
+            || exact.is_some_and(|requested| entry.revision != requested.revision)
+        {
             return Err("Archived fits changed while loading the selection".into());
         }
-        let shot = entry.decode_shot(raw)?;
-        let accepted = |plane: &super::Plane| {
-            TurnRange::FIRST_1000
-                .fits()
-                .filter(|&window| plane.fitted_q(window).is_some())
-                .count()
-        };
-        if [accepted(&shot.h), accepted(&shot.v)] != [requested.h_accepted, requested.v_accepted]
-            || [entry.h_accepted, entry.v_accepted] != [requested.h_accepted, requested.v_accepted]
+        let shot = entry.decode_shot(raw, self.mode)?;
+        let counts = [entry.h_accepted, entry.v_accepted];
+        if [accepted_count(&shot.h), accepted_count(&shot.v)] != counts
+            || exact.is_some_and(|requested| [requested.h_accepted, requested.v_accepted] != counts)
         {
             return Err("Archived fit counts did not match the index".into());
         }
+        self.legacy_modes = meta.fit_mode.is_none();
+        self.anchor = Some(anchor.clone());
         self.selection = Some(Selection {
             entry,
             indexed: shot,
             private: None,
+            revision_validated: exact.is_some(),
         });
-        self.rows.pop_front();
+        if exact.is_some() {
+            self.rows.pop_front();
+        }
+        self.beam_fallback = None;
         self.message = None;
         Ok(())
     }
@@ -352,9 +468,44 @@ impl ArchivedFits {
             self.retry(request, &meta.message, now);
             return Ok(());
         }
+        if request.is_archive_read() {
+            match meta.fit_mode {
+                Some(mode) if mode == self.mode => {}
+                None if self.mode == FitMode::BeamVerified && request.is_paging() => {}
+                None if self.mode == FitMode::PositionOnly => {
+                    self.legacy_modes = true;
+                    if let (Request::GetCurrent(anchor), Some(fallback)) =
+                        (&request, self.beam_fallback.take())
+                    {
+                        if fallback.entry.cursor() == *anchor {
+                            self.mode = FitMode::BeamVerified;
+                            self.selection = Some(fallback);
+                        }
+                    }
+                    self.message = Some(POSITION_UNSUPPORTED.into());
+                    return Ok(());
+                }
+                _ => return Err("IOC did not confirm the requested fit mode".into()),
+            }
+        }
         match (request, meta.status.as_str()) {
             (Request::List(before), "ok") => self.receive_page(meta, before),
-            (Request::Get(requested), "ok") => self.receive_get(meta, requested, raw),
+            (Request::Get(requested), "ok") => {
+                self.receive_get(meta, &requested.cursor(), Some(&requested), raw)
+            }
+            (Request::GetCurrent(anchor), "ok") => self.receive_get(meta, &anchor, None, raw),
+            (Request::GetCurrent(_), "unavailable" | "expired") => {
+                self.beam_fallback = None;
+                let reason = meta.unavailable_reason.map_or_else(
+                    || "g/v for older fits".into(),
+                    |reason| reason.replace('_', " "),
+                );
+                self.message = Some(format!(
+                    "{} fits unavailable for this archive · {reason}",
+                    self.mode.label()
+                ));
+                Ok(())
+            }
             (Request::Get(_), "expired") => {
                 self.rows.pop_front();
                 Err("Indexed result expired · g/v for older fits".into())
@@ -388,7 +539,7 @@ impl ArchivedFits {
                     .selection
                     .as_mut()
                     .ok_or_else(|| "No indexed selection to refit".to_owned())?;
-                let shot = selected.entry.decode_shot(raw)?;
+                let shot = selected.entry.decode_shot(raw, FitMode::BeamVerified)?;
                 selected.private = Some((threshold, shot));
                 self.message = None;
                 Ok(())
@@ -419,8 +570,8 @@ impl ArchivedFits {
     }
 
     fn fail(&mut self, request: &Request, reason: &str) {
-        let service = if request.is_navigation() {
-            "Archived fits"
+        let service = if request.is_archive_read() {
+            self.mode.label()
         } else {
             "Private refit"
         };

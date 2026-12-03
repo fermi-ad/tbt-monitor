@@ -301,6 +301,34 @@ fn numeric_archive_prefix_matches_live_steady_tune() {
             expected_reason == "missing_paired_intensity"
         );
     }
+
+    let gate = archive_proof();
+    let position_only = position_only_with(&prefix, &gate, &optics);
+    for ((plane, _), position) in PLANES.into_iter().zip(position_only) {
+        assert_eq!(position.scheduled, 37);
+        assert_eq!(position.accepted, 37);
+        assert_eq!(position.accepted_inside_gate, 16);
+        assert!(position.quality_reasons.is_empty());
+        assert_eq!(
+            position.q,
+            series[plane]
+                .iter()
+                .map(|point| point.q)
+                .collect::<Vec<_>>()
+        );
+    }
+    let [poor_position_h, _] = position_only_with(&prefix, &gate, &wrong_optics);
+    assert_eq!(poor_position_h.q.last(), Some(&None));
+    assert!(
+        poor_position_h
+            .quality_reasons
+            .contains_key("low_spatial_overlap")
+    );
+    assert!(
+        !poor_position_h
+            .quality_reasons
+            .contains_key(ARCHIVE_COVERAGE_GAP)
+    );
 }
 
 #[test]
