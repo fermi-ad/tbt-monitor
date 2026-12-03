@@ -139,7 +139,7 @@ fn receipt_paths(
     Ok(result)
 }
 
-fn profile_key(recorded: bool, recover_from: Option<&SourceConfig>) -> Result<String> {
+pub(super) fn profile_key(recorded: bool, recover_from: Option<&SourceConfig>) -> Result<String> {
     digest_json(&json!({
         "version": PROFILE_VERSION,
         "algorithm": injection::EARLY_TUNE_ALGORITHM,
@@ -187,7 +187,7 @@ fn visit(
     }
     reference(
         path,
-        &item,
+        receipt,
         options.recent_state_dir.as_deref(),
         recover_from,
         profile_key,

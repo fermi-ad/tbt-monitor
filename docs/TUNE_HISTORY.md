@@ -172,10 +172,21 @@ idempotent. Reports distinguish completely unavailable results from the
 index count of captures with any missing coverage.
 
 Supply `--archived-index "$INDEX"` to `history-serve`, with the file on a
-read-only mount from its own directory. The importer is the only writer.
+read-only mount from its own directory. Use the importer for completed
+backfill batches. Pause the incremental index writer around large imports.
 The existing reflected IOC mapping carries these variants. The existing
 restricted Spark archive reader supplies waveforms to the deadline-bound
 private replay worker. The index contains the trajectories and provenance.
+
+The optional `deploy/archived-tune-index.yml` service runs `archived-sync`.
+Set the inclusive `TUNE_ARCHIVED_FROM_TRANSFERRED_MS` to a verified offload
+time. Start it at the oldest receipt still needed for the recent recorded
+fit join, or at the end of a complete baseline. The worker reads the live
+archive catalog and recent fits on the history host, uses its restricted
+Spark reader, and commits discoveries and failed receipt retries to
+`sync.json` beside the SQLite file. Keep this checkpoint across service
+restarts and when the index is extended by the full backfill. The process
+binds no additional listener.
 
 ### December 3 validation
 

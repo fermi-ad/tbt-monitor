@@ -526,6 +526,36 @@ impl Catalog {
             .optional()?)
     }
 
+    /// Page by offload time so a late receipt is discoverable regardless of the shot time.
+    pub(crate) fn verified_transfers(
+        &self,
+        from_ms: u64,
+        after: Option<(u64, u64)>,
+        limit: usize,
+    ) -> Result<Vec<(u64, ArchiveRecord)>> {
+        ensure!(
+            (1..=50).contains(&limit),
+            "invalid verified transfer page size"
+        );
+        let (after_transfer, after_target) = after.unwrap_or((0, 0));
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {SELECT_RECORD},transferred_at_ms FROM archives
+             WHERE transfer_state='verified' AND receipt_json IS NOT NULL AND remote_path IS NOT NULL
+               AND transferred_at_ms >= ?1 AND (transferred_at_ms,target_ms) > (?2,?3)
+             ORDER BY transferred_at_ms,target_ms LIMIT ?4"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                sql_ms(from_ms)?,
+                sql_ms(after_transfer)?,
+                sql_ms(after_target)?,
+                limit
+            ],
+            |row| Ok((row.get(8)?, read_record(row)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn record_at(&self, target_ms: u64) -> Result<Option<ArchiveRecord>> {
         Ok(self
             .connection

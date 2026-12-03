@@ -1,6 +1,7 @@
 //! Derivation of saved archive references and isolated raw-prefix refits.
 
 mod batch;
+mod sync;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,8 +10,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::seed::{self, ArchiveIntensity, Item, VerifiedPrefixes};
-use super::{PositionManifest, archive_time, exact_pairs};
+use super::seed::{self, ArchiveIntensity, VerifiedPrefixes};
+use super::{PositionManifest, Receipt, archive_time, exact_pairs};
 use crate::archive::gate::{BeamEvidence, EarlyIntensityEvidence, GATE_VERSION};
 use crate::archive::storage::early_intensity_evidence;
 use crate::tune::archived::Record;
@@ -19,6 +20,7 @@ use crate::tune::runtime::SourceConfig;
 use crate::tune::{InjectionModes, SourceProvenance, SpillInput, TraceInput, recent};
 
 pub use batch::{FitBatchOptions, ImportOptions, fit_batch, import};
+pub use sync::{SyncOptions, run as sync};
 
 const NUMERIC: &str = "retained_numeric_prefix";
 const MASK: &str = "retained_threshold_mask";
@@ -238,12 +240,11 @@ fn decode_samples(bytes: &[u8]) -> Vec<f32> {
 
 fn reference(
     path: &Path,
-    item: &Item,
+    receipt: &Receipt,
     recent_state: Option<&Path>,
     recover_from: Option<&SourceConfig>,
     profile_key: &str,
 ) -> Result<Record> {
-    let receipt = &item.receipt;
     let prefixes = seed::verified_prefixes(
         path,
         receipt.target_ms,

@@ -244,6 +244,10 @@ offload/replay paths first. Bring up the compatible collector with
 the first verified receipt from Spark, including actual position byte counts
 and the prefix inventory, before widening the pilot.
 
+Use a collector-only copy of the policy when other services still mount the
+shared beam policy. Add the intensity retention setting to that copy and point
+only the collector at it. Match the remaining values to the shared policy.
+
 To roll back numeric writes, return the collector's setting to `0` on the
 compatible version. Keep the compatible readers for existing schema-2
 spool files and archives. Carry forward the catalog, durable cursors,

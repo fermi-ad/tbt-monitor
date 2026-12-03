@@ -87,6 +87,8 @@ enum Command {
     ArchivedFitBatch(tbt_monitor::tune::replay::historical::FitBatchOptions),
     /// Import archive fit batches into a dedicated history index.
     ArchivedImport(tbt_monitor::tune::replay::historical::ImportOptions),
+    /// Reconcile verified offload receipts with the dedicated archive fit index.
+    ArchivedSync(tbt_monitor::tune::replay::historical::SyncOptions),
     /// Run the position replay job prepared by the query sidecar.
     #[command(hide = true)]
     ReplayWorker {
@@ -215,6 +217,7 @@ fn main() -> Result<()> {
             tbt_monitor::tune::replay::historical::fit_batch(options)
         }
         Command::ArchivedImport(options) => tbt_monitor::tune::replay::historical::import(options),
+        Command::ArchivedSync(options) => tbt_monitor::tune::replay::historical::sync(options),
         Command::ReplayWorker { job } => tbt_monitor::tune::replay::run_worker(&job),
     }
 }
