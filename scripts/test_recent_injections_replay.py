@@ -142,6 +142,12 @@ def qualify(corpus, inventory, calibration, scratch, output):
                                         ) + np.float32(offset)
                                     positions[slot, ~np.isfinite(positions[slot])] = np.nan
                             positions.tofile(waves)
+                            if plane == "H":
+                                # The old database holds finite HP201 positions under a
+                                # ring-wide beam gate. The reader must leave that slot blank.
+                                slot = names.index("HP201")
+                                assert np.isfinite(positions[slot]).any()
+                                positions[slot] = np.nan
 
                             def means(s):
                                 count = np.isfinite(s).sum(axis=1)
@@ -233,6 +239,7 @@ def qualify(corpus, inventory, calibration, scratch, output):
         "fixed_tune_algorithm": FROZEN_ALGORITHM,
         "accepted_delta_q": counts,
         "missing_bpm": "VP204",
+        "requires_channel_beam_evidence": "HP201",
         "orbit_slices": ["early", "late", 2, 465],
         "positions_compared": len(expected) * 120 * 4,
         "first_source_ms": expected[0],

@@ -196,7 +196,7 @@ class CollectorPipeline(unittest.TestCase):
                     self.last_mode[db] = timestamp
 
     def inject(self, target, beam=True, samples=1024, omitted=(), mismatched=(), only=None,
-               global_mode=0, missing_board_mode=None, spikes=False):
+               global_mode=0, missing_board_mode=None, spikes=False, intensity_by_source=None):
         self.modes(target, global_mode, missing_board_mode)
         position = array.array("f", (math.sin(2 * math.pi * .663 * i) for i in range(samples))).tobytes()
         intensity = array.array("f", [1000.0 if beam else 100.0] * samples)
@@ -204,6 +204,7 @@ class CollectorPipeline(unittest.TestCase):
             for index in range(0, samples, 101):
                 intensity[index] = 225.0
         raw_intensity = intensity.tobytes()
+        intensity_by_source = intensity_by_source or {}
         for source in self.config["sources"]:
             identity = source["id"]
             if identity in omitted or (only is not None and identity not in only):
@@ -211,13 +212,19 @@ class CollectorPipeline(unittest.TestCase):
             ident = str(target + source["db"] % 3) + "-17"
             self.clients[source["db"]].command("XADD", source["position_key"], ident, "_", position)
             intensity_id = str(target + source["db"] % 3 + 1) + "-17" if identity in mismatched else ident
-            self.clients[source["db"]].command("XADD", source["intensity_key"], intensity_id, "_", raw_intensity)
+            self.clients[source["db"]].command("XADD", source["intensity_key"], intensity_id, "_",
+                                               intensity_by_source.get(identity, raw_intensity))
 
     def archive(self):
         return self.spool / self.rows("archives")[0]["relative_path"]
 
     def test_complete_archive_export_and_receiver(self):
-        self.inject(int(time.time() * 1000) - 30000)
+        self.policy["gate"]["max_turns"] = 512
+        measured = array.array("f", [1000.0] * 1024)
+        measured[512] = 200.0
+        measured[900] = math.nan
+        measured[999] = 0.0
+        self.inject(int(time.time() * 1000) - 30000, intensity_by_source={"HP101": measured.tobytes()})
         self.start()
         self.wait(lambda: len(self.rows("archives")) == 1)
         archive = self.archive()
@@ -231,6 +238,24 @@ class CollectorPipeline(unittest.TestCase):
         self.assertFalse(manifest["synthetic"])
         self.assertEqual(len(manifest["streams"]), 120)
         self.assertTrue(all(":POSITION_RAW_R" in row["stream_key"] for row in manifest["streams"]))
+        early = manifest["early_intensity_evidence"]
+        self.assertEqual(early["version"], "raw-intensity-threshold-mask-v1")
+        self.assertEqual(len(early["sources"]), 120)
+        partner = next(row for row in manifest["source_provenance"] if row["source_id"] == "HP101")
+        self.assertEqual(partner["checksum_sha256"], hashlib.sha256(measured.tobytes()).hexdigest())
+        self.assertEqual(partner["stream_id"], early["sources"]["HP101"]["stream_id"])
+        for row in manifest["streams"]:
+            proof = early["sources"][row["source_id"]]
+            expected = dict(stream_id=row["stream_id"], threshold=200.0, turn_count=1000,
+                            above_threshold_hex="ff" * 125)
+            if row["source_id"] == "HP101":
+                above = bytearray.fromhex(expected["above_threshold_hex"])
+                for turn in (512, 900, 999):
+                    above[turn // 8] &= ~(1 << (turn % 8))
+                nonfinite = bytearray(125)
+                nonfinite[900 // 8] = 1 << (900 % 8)
+                expected.update(above_threshold_hex=above.hex(), nonfinite_hex=nonfinite.hex())
+            self.assertEqual(proof, expected)
         self.assertEqual(len(list((Path(result["bundle_dir"]) / "payloads").glob("*.bin"))), 120)
         if shutil.which("zstd"):
             row = self.rows("archives")[0]
@@ -250,6 +275,9 @@ class CollectorPipeline(unittest.TestCase):
         value = json.loads(subprocess.check_output([str(BINARY), "verify", "--archive", str(self.archive())]))
         self.assertEqual(value["capture_status"], "Partial")
         self.assertEqual(value["captured_streams"], 118)
+        proof_ids = value["manifest"]["early_intensity_evidence"]["sources"].keys()
+        self.assertEqual(set(proof_ids), {row["source_id"] for row in value["manifest"]["streams"]})
+        self.assertTrue({"HP101", "VP102"}.isdisjoint(proof_ids))
 
     def test_no_beam_with_spikes_retains_no_waveforms(self):
         self.inject(int(time.time() * 1000) - 30000, beam=False, spikes=True)

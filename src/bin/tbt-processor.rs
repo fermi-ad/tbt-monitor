@@ -2,12 +2,14 @@
 
 #[cfg(feature = "tune-history-rpc")]
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 use tbt_monitor::tune::{
     MeasurementSpec,
+    recent::{self, OrbitSlice},
     runtime::{self, ServeOptions},
 };
 
@@ -76,12 +78,53 @@ enum Command {
     },
     /// Restore recent injection history from verified captures and saved trajectory generations.
     RecentSeed(tbt_monitor::tune::replay::seed::SeedOptions),
+    /// Print one Recent injections page from a local history database (read-only).
+    RecentQuery(RecentQuery),
     /// Run the position replay job prepared by the query sidecar.
     #[command(hide = true)]
     ReplayWorker {
         #[arg(long)]
         job: PathBuf,
     },
+}
+
+#[derive(Args, Serialize)]
+struct RecentQuery {
+    /// Directory containing recent-injections/history.sqlite.
+    #[arg(long)]
+    #[serde(skip)]
+    state_dir: PathBuf,
+    /// Maximum number of newest beam-confirmed injections (1–200).
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    /// First stored turn in the inclusive range (2–1000).
+    #[arg(long, default_value_t = 2)]
+    start_turn: u16,
+    /// Last stored turn in the inclusive range (2–1000).
+    #[arg(long, default_value_t = 465)]
+    end_turn: u16,
+}
+
+impl RecentQuery {
+    fn run(self) -> Result<()> {
+        let orbit = OrbitSlice::Range {
+            start: self.start_turn,
+            end: self.end_turn,
+        };
+        let page = recent::read_saved(&self.state_dir, self.limit, orbit)?;
+        // Keep the production page fields. The echoed query lets a local
+        // viewer reject an incompatible or stale slice before displaying it.
+        #[derive(Serialize)]
+        struct Reply {
+            query: RecentQuery,
+            #[serde(flatten)]
+            page: recent::Page,
+        }
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer(&mut out, &Reply { query: self, page })?;
+        writeln!(out)?;
+        Ok(out.flush()?)
+    }
 }
 
 fn main() -> Result<()> {
@@ -159,6 +202,7 @@ fn main() -> Result<()> {
             rpc::serve(listen, state_dir, replay)
         }
         Command::RecentSeed(options) => tbt_monitor::tune::replay::seed::run(options),
+        Command::RecentQuery(options) => options.run(),
         Command::ReplayWorker { job } => tbt_monitor::tune::replay::run_worker(&job),
     }
 }

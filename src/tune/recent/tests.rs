@@ -1,5 +1,6 @@
 use super::super::injection::{
-    ALGORITHM, EARLY_TUNE_ALGORITHM, LEGACY_ALGORITHM, LEGACY_EARLY_TUNE_ALGORITHM,
+    ALGORITHM, ARCHIVE_PAIRED_INTENSITY, EARLY_TUNE_ALGORITHM, EXTENDED_ARCHIVE_GATE,
+    LEGACY_ALGORITHM, LEGACY_EARLY_TUNE_ALGORITHM,
 };
 use super::super::{MeasurementSpec, PlaneResult, WindowResult};
 use super::*;
@@ -118,6 +119,7 @@ fn fixed(shot: &BeamShot, algorithm: &str, early_q: f64, late_q: Option<f64>) ->
         source_time_ms: shot.source_time_ms,
         beam_evidence: match shot.orbit_evidence.as_str() {
             "archive_gate" => "archive_gate",
+            ARCHIVE_PAIRED_INTENSITY => ARCHIVE_PAIRED_INTENSITY,
             _ => "paired_live_intensity",
         }
         .into(),
@@ -158,6 +160,8 @@ fn early_tunes(q: f64) -> EarlyTuneTrajectory {
         .step_by(EARLY_TUNE_STEP_TURNS)
         .map(|start| EarlyTunePoint {
             turn_start_1: start,
+            beam_evidence: None,
+            n_channels: None,
             turn_stop_1: start + EARLY_TUNE_WINDOW_TURNS - 1,
             q: (start != 26).then_some(q),
             reasons: if start == 26 {
@@ -322,6 +326,132 @@ fn early_tunes_attach_to_current_shot_with_live_evidence_precedence() -> Result<
     upsert_shot_with_early(dir, &archived, &early_tunes(0.68))?;
     let still_live = page(dir, 20, slice)?;
     assert_eq!(still_live.revision, updated.revision);
+    Ok(())
+}
+
+#[test]
+fn persisted_gate_upgrades_to_paired_archive_then_live_without_losing_provenance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let slice = OrbitSlice::Range { start: 2, end: 129 };
+    let make = |evidence: &str, q: f64, id: &str| {
+        let mut capture = shot(100);
+        capture.id = id.into();
+        capture.bpms.get_mut("H").unwrap()[0] = "HP201".into();
+        capture.sources[0].id = "HP201".into();
+        capture.orbit_evidence = evidence.into();
+        capture.injection = Some(fixed(&capture, ALGORITHM, q, Some(q + 0.001)));
+        capture
+    };
+    let gate = make("archive_gate", 0.63, "archive");
+    upsert_shot_with_early(dir, &gate, &early_tunes(0.63))?;
+    // Restore the actual pre-upgrade schema and a legacy HP201 orbit blob.
+    let old_db = rusqlite::Connection::open(dir.join("recent-injections/history.sqlite"))?;
+    old_db.execute("DROP TABLE archive_paired_profiles", [])?;
+    let old = page(dir, 20, slice)?;
+    assert_eq!(old.shots[0].planes["H"].orbit, [None]);
+    assert_eq!(old.shots[0].planes["H"].orbit_counts, [0]);
+    assert_eq!(old.shots[0].early_tune_evidence, Some("archive_gate"));
+
+    let extension = |plane: &str, q, channels| {
+        let mut partial = early_tunes(0.63);
+        for point in partial
+            .values_mut()
+            .flatten()
+            .filter(|p| p.turn_stop_1 > 512)
+        {
+            point.q = None;
+            point.reasons = vec!["archive_beam_gate_does_not_cover_window".into()];
+        }
+        let added = partial.get_mut(plane).unwrap().last_mut().unwrap();
+        added.q = Some(q);
+        added.reasons.clear();
+        added.n_channels = Some(channels);
+        added.beam_evidence = Some(ARCHIVE_PAIRED_INTENSITY.into());
+        partial
+    };
+    upsert_shot_with_early(dir, &gate, &extension("H", 0.641, 25))?;
+    upsert_shot_with_early(dir, &gate, &extension("V", 0.725, 20))?;
+    let joined = page(dir, 1, slice)?;
+    assert_eq!(joined.shots[0].orbit_evidence, "archive_gate");
+    assert_eq!(joined.shots[0].fixed_tune_evidence, Some("archive_gate"));
+    assert_eq!(
+        joined.shots[0].early_tune_evidence,
+        Some(EXTENDED_ARCHIVE_GATE)
+    );
+    assert_eq!(
+        joined.shots[0].planes["H"]
+            .early_trajectory
+            .last()
+            .unwrap()
+            .q,
+        Some(0.641)
+    );
+    assert_eq!(
+        joined.shots[0].planes["V"]
+            .early_trajectory
+            .last()
+            .unwrap()
+            .q,
+        Some(0.725)
+    );
+    upsert_shot_with_early(dir, &gate, &extension("H", 0.648, 20))?;
+    assert!(matches!(
+        read(dir, 1, slice, Some(&joined.revision))?,
+        Read::Unchanged(_)
+    ));
+
+    let mut archived = make(ARCHIVE_PAIRED_INTENSITY, 0.65, "archive");
+    archived.positions.get_mut("H").unwrap()[0][0] = f32::NAN;
+    for _ in 0..2 {
+        upsert_shot_with_early(dir, &archived, &early_tunes(0.65))?;
+        upsert_shot_with_early(dir, &gate, &early_tunes(0.63))?;
+    }
+    let strong = page(dir, 20, slice)?;
+    assert_ne!(old.revision, strong.revision);
+    assert_eq!(strong.shots.len(), 1);
+    assert_eq!(strong.shots[0].orbit_evidence, ARCHIVE_PAIRED_INTENSITY);
+    assert_eq!(strong.shots[0].planes["H"].orbit, [Some(3.)]);
+    assert_eq!(strong.shots[0].planes["H"].orbit_counts, [1]);
+    assert_eq!(
+        strong.shots[0].fixed_tune_evidence,
+        Some(ARCHIVE_PAIRED_INTENSITY)
+    );
+    assert_eq!(
+        strong.shots[0].early_tune_evidence,
+        Some(ARCHIVE_PAIRED_INTENSITY)
+    );
+    assert_eq!(strong.shots[0].planes["H"].tune.early, Some(0.65));
+    assert_eq!(
+        strong.shots[0].planes["H"].early_trajectory[0].q,
+        Some(0.65)
+    );
+    upsert_shot_with_early(dir, &archived, &early_tunes(0.65))?;
+    upsert_shot_with_early(dir, &gate, &extension("H", 0.64, 25))?;
+    assert!(matches!(
+        read(dir, 20, slice, Some(&strong.revision))?,
+        Read::Unchanged(_)
+    ));
+    let live = make("live_paired_intensity", 0.67, "live");
+    upsert_shot_with_early(dir, &live, &early_tunes(0.67))?;
+    let measured = page(dir, 20, slice)?;
+    assert_eq!(measured.shots.len(), 1);
+    assert_eq!(measured.shots[0].orbit_evidence, "live_paired_intensity");
+    assert_eq!(measured.shots[0].planes["H"].orbit_counts, [2]);
+    assert_eq!(
+        measured.shots[0].fixed_tune_evidence,
+        Some("paired_live_intensity")
+    );
+    assert_eq!(
+        measured.shots[0].early_tune_evidence,
+        Some("paired_live_intensity")
+    );
+    assert_eq!(measured.shots[0].planes["H"].tune.early, Some(0.67));
+    upsert_shot_with_early(dir, &archived, &early_tunes(0.65))?;
+    assert!(matches!(
+        read(dir, 20, slice, Some(&measured.revision))?,
+        Read::Unchanged(_)
+    ));
     Ok(())
 }
 
@@ -564,7 +694,11 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
             )
         })
         .collect();
-    let early = early_tunes(0.650123456789012);
+    let mut early = early_tunes(0.650123456789012);
+    for point in early.values_mut().flatten().filter(|p| p.turn_stop_1 > 512) {
+        point.beam_evidence = Some(ARCHIVE_PAIRED_INTENSITY.into());
+        point.n_channels = Some(59);
+    }
     let shots = (0..CAPACITY)
         .map(|i| {
             let planes = ["H", "V"]
@@ -598,12 +732,12 @@ fn fully_populated_display_fits_the_history_bridge_reply_budget() {
             Shot {
                 id: format!("1796059983034-0000000000000000-{i:03}"),
                 source_time_ms: 1796059983034 + i as u64,
-                orbit_evidence: "live_paired_intensity".into(),
+                orbit_evidence: "archive_gate".into(),
                 calibration_sha256: Some("f".repeat(64)),
                 fixed_tune_algorithm: Some(ALGORITHM),
-                fixed_tune_evidence: Some("paired_live_intensity"),
+                fixed_tune_evidence: Some("archive_gate"),
                 early_tune_algorithm: Some(EARLY_TUNE_ALGORITHM),
-                early_tune_evidence: Some("paired_live_intensity"),
+                early_tune_evidence: Some(EXTENDED_ARCHIVE_GATE),
                 planes,
             }
         })

@@ -1,5 +1,6 @@
 //! Position-only analysis of immutable captures verified by the Spark offloader.
 
+mod exact_pairs;
 pub mod seed;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::archive::gate::BeamEvidence;
-use crate::archive::storage::{ArchiveRecord, Catalog, export_archive};
+use crate::archive::storage::{ArchiveRecord, Catalog, early_intensity_evidence, export_archive};
 
 use super::{
     AcceptedSpec, EnsembleMode, MeasurementSpec, SourceProvenance, SpillInput, TraceInput,
@@ -817,7 +818,9 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
         format!("{:x}", Sha256::digest(&manifest_bytes)) == job.manifest_sha256,
         "archive manifest checksum differs from the verified receipt"
     );
-    let manifest: PositionManifest = serde_json::from_slice(&manifest_bytes)?;
+    let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    let paired = early_intensity_evidence(&manifest_value)?;
+    let manifest = PositionManifest::deserialize(&manifest_value)?;
     ensure!(
         manifest.target_ms == job.archive.target_ms
             && manifest.capture_diagnostics.status == job.archive.capture_status,
@@ -850,7 +853,9 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
         captured_at_ms: job.archive.target_ms,
         synthetic: false,
         traces: Vec::new(),
-        warnings: vec!["Position-only replay. Per-turn beam fraction is unavailable.".into()],
+        warnings: vec![
+            "Full-spill replay uses positions. Full-spill beam fractions are unavailable.".into(),
+        ],
     };
     let mut sources = Vec::new();
     let mut usable_turns_by_source = BTreeMap::new();
@@ -864,6 +869,10 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
         .collect();
     for row in manifest.streams {
         let samples = read_position(&bundle, &row)?;
+        let threshold = paired
+            .as_ref()
+            .and_then(|p| p.recorded_source(&row.source_id, &row.stream_id))
+            .map_or(0.0, |s| s.threshold());
         let usable = samples
             .iter()
             .position(|x| !x.is_finite())
@@ -889,7 +898,7 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
             source_key: row.stream_key,
             source_stream_id: row.stream_id,
             intensity_stream_id: None,
-            beam_threshold: 0.0,
+            beam_threshold: threshold,
             samples,
             intensity: None,
         });
@@ -899,7 +908,10 @@ fn analyze_archive(path: &Path, work: &Path, job: WorkerJob) -> Result<ReplayRes
     let early_measurement = archive_gate
         .as_ref()
         .filter(|_| qualified_mode)
-        .map(|proof| injection::measure_archive(&input, proof));
+        .map(|proof| match &paired {
+            Some(pairs) => injection::measure_archive_paired(&input, pairs),
+            None => injection::measure_archive(&input, proof),
+        });
     if early_measurement.is_none() {
         input.warnings.push("injection estimate unavailable: archive beam or acquisition-time mode evidence is missing".into());
     }

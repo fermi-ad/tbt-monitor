@@ -9,10 +9,10 @@ an already-selected publication open after it expires from the list.
 Newly processed captures also carry the fixed-window injection measurement
 for that acquisition when available. A saved record retains the result and
 optics identity used for its calculation. Older saved records can lack this
-field. Replaying an archive uses its verified beam-gate evidence and the
-configured, checksummed optics table. The replay retains the stored acquisition
-time. The beam gate and the per-member intensity checks on live data provide
-different evidence, identified in the result.
+field. Replay uses the verified archive, its acquisition-time beam and mode
+evidence, and the configured, checksummed optics table. The result identifies
+whether the measurement had paired intensity for each BPM or a common beam
+interval for the shot.
 
 The independent injection publication carries the first available result
 from turns 2–129 and 338–465. It can arrive while the long trajectory is still
@@ -28,8 +28,9 @@ processor keeps publishing through query or replay outages.
 
 In BPM Hub, open **Delivery Ring → TUNE → Recent injections**. Choose
 1–200 beam-confirmed injections for this display. The default is 20.
-The default range is **Turns 2–465**. Use **Custom** to choose inclusive
-stored turns from 2 through 1,000. Enter one turn for a single-turn orbit.
+Press **s** for the opening range, **2–465**, or **k** for **2–1,000**.
+Use **Custom** (**r**) to choose an inclusive range. Enter one turn for a
+single-turn orbit.
 
 - **By shot** places the oldest shot on the left and the newest on the right.
   Signed ΔQ is the last fit minus the first fit among the 128-turn windows
@@ -38,13 +39,21 @@ stored turns from 2 through 1,000. Enter one turn for a single-turn orbit.
   the corresponding ΔQ blank.
 - **Tune/turn** overlays the accepted fits at their window centres over
   the selected range. A new window starts every 24 stored turns, beginning
-  at turn 2. Rejected fits leave gaps. **Full spill** shows the separately
-  calculated longer trajectory.
+  at turn 2. The last complete fit in 2–1,000 spans turns 866–993 and
+  appears at turn 929.5. For each selected plane the marker identifies the
+  largest measured absolute change from the first scheduled fit in the
+  range. The readout gives the signed change and its center turn. It needs
+  a valid baseline and at least one later accepted fit. The counts identify
+  archive coverage gaps, fit-quality rejections and unavailable rejection
+  details. **Full spill** (**f**) shows the separately calculated longer
+  trajectory.
 - **Orbit** plots the mean of beam-qualified centroid positions in
-  millimetres at each BPM over the selected range. Live positions use paired
-  intensity and acquisition-time mode evidence. An archive can qualify only
-  its recorded beam interval. The display identifies the evidence and shows
-  when fewer turns contribute to a mean than requested.
+  millimetres over the selected range, in beam order from injection. The
+  horizontal axis starts HP301, HP201, HP203. The vertical axis starts
+  VP302, VP202, VP204. Missing readings leave gaps. HP201 appears when its
+  own intensity qualifies a finite position. Archive rows with only a common
+  beam interval show its slot empty. The displayed turn counts measure the
+  actual support for each mean. [Beam order and HP201 measurements](PHYSICS_QUESTIONS.md#2026-12-02--in-what-order-does-the-beam-pass-the-bpms-after-injection)
 
 The default range uses turns 2–129 and 338–465 as its ΔQ endpoints, the
 same windows as the fixed injection readout on the main TUNE page.
@@ -92,11 +101,60 @@ The shot fields `fixed_tune_algorithm` and `early_tune_algorithm` identify
 the two fit products when available. Their current method IDs are
 `injection-tune-delta-v2` and `injection-tune-trajectory-v2`. The `v1` IDs
 identify the previous overlap cutoff. Tune evidence is available separately
-as `fixed_tune_evidence` and `early_tune_evidence`. Saved publications retain
-the method used when they were measured. Once an archive has been reprocessed,
-the recent query prefers the current method for that shot. Live evidence
-takes precedence within a method. Stores created before the range view remain
-readable while the archive seed service verifies recent receipts again.
+as `fixed_tune_evidence` and `early_tune_evidence`. `archive_paired_intensity`
+identifies fits with per-BPM threshold evidence from the original acquisition.
+Legacy `archive_gate` identifies the recorded common beam interval. A
+partially recovered trajectory can use `archive_gate_and_paired_intensity`.
+Each extended window then carries its own evidence and contributing BPM
+count. Saved publications retain the method used when measured. Once an
+archive has been reprocessed, the recent query prefers the current method
+for that shot. Live evidence takes precedence within a method. Stores created
+before the range view remain readable while the archive seed service verifies
+recent receipts again.
+
+## Local replay and analysis
+
+The native reader accepts a local state directory containing
+`recent-injections/history.sqlite`. Use a saved state or a consistent
+SQLite backup of that database. To read the latest 20 beam-confirmed shots
+at stored turn 900, run the processor locally.
+
+```sh
+cargo build --locked --bin tbt-processor
+target/debug/tbt-processor recent-query --state-dir "$STATE_DIR" \
+  --start-turn 900 --end-turn 900 --limit 20
+```
+
+Standard output contains the recent page JSON with a `query` field recording
+the requested depth and inclusive turns. Missing measurements remain null.
+To inspect the same data in Ghostty, pass the state directory and this
+processor executable to `bpm-hub-tui --recent-replay STATE_DIR --processor PATH`.
+Add `--tune-1000` to open Tune/turn directly at turns 2–1,000.
+
+To test changes to the tune estimator, rebuild the processor and calculate
+fresh fits in a new local state directory. Reseeding uses a verified
+archive, its adjacent receipt, and the matching inventory, calibration and optics.
+
+```sh
+TBT_INJECTION_OPTICS_FILE="$OPTICS_CSV" target/debug/tbt-processor recent-seed \
+  --state-dir "$NEW_STATE_DIR" --sources "$SOURCES_JSON" \
+  --orbit-calibration "$CALIBRATION_JSON" --archive-file "$ARCHIVE_TAR_ZST"
+```
+
+Repeat `--archive-file` for additional shots. Open the new state with the
+native Hub or inspect it with `recent-query`. The stored history holds
+derived fits and qualified orbits. Recomputing an estimator requires its
+archived inputs.
+
+When the original intensity partners might still be in the acquisition
+streams, add `--recover-exact-intensity` to `recent-seed` and supply the
+original source configuration. This opt-in pass reads the exact Redis IDs
+and checks the full payload lengths and SHA-256 digests against the verified
+manifest. Its report counts recovered, absent, and mismatched partners.
+Partial recovery can extend one plane when enough qualified BPMs and
+digitizers support a later fit. Inside the original gate the partial
+trajectory keeps the recorded interval's measurement. For a bounded first
+catalog check, use `--limit 1 --poll-seconds 0`.
 
 ## Deployment
 
