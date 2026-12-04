@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod archived;
 pub mod history;
 pub mod injection;
 mod injection_modes;

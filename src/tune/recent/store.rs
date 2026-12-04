@@ -1,5 +1,6 @@
 use super::super::injection::{
-    ALGORITHM, EARLY_TUNE_ALGORITHM, LEGACY_ALGORITHM, LEGACY_EARLY_TUNE_ALGORITHM,
+    ALGORITHM, ARCHIVE_PAIRED_INTENSITY, EARLY_TUNE_ALGORITHM, EXTENDED_ARCHIVE_GATE,
+    LEGACY_ALGORITHM, LEGACY_EARLY_TUNE_ALGORITHM,
 };
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
@@ -7,14 +8,15 @@ use fs2::FileExt;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fs::{self, File, OpenOptions},
     io,
     path::Path,
     time::Duration,
 };
 
-const FILENAME: &str = "recent-injections/history.sqlite";
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL, revision INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta VALUES(1, lower(hex(randomblob(16))), 0);
@@ -42,6 +44,36 @@ const INJECTION_PROFILE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS injection_pro
 const ARCHIVE_RANK: i32 = 1;
 const LIVE_RANK: i32 = 2;
 
+// Older readers and writers understand only ranks 1 and 2. Keep their table
+// intact and store the exact archived fits separately. A live fit of the same
+// algorithm always wins, regardless of which version of the writer saved it.
+const PAIRED_PROFILE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS archive_paired_profiles(
+        id TEXT NOT NULL REFERENCES shots ON DELETE CASCADE,
+        algorithm TEXT NOT NULL,
+        evidence TEXT NOT NULL CHECK(evidence IN ('archive_gate_and_paired_intensity','archive_paired_intensity')),
+        payload TEXT NOT NULL,
+        PRIMARY KEY(id,algorithm)
+     )";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileEvidence {
+    Gate,
+    ExtendedGate,
+    ArchivePaired,
+    Live,
+}
+
+impl ProfileEvidence {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gate => "archive_gate",
+            Self::ExtendedGate => EXTENDED_ARCHIVE_GATE,
+            Self::ArchivePaired => ARCHIVE_PAIRED_INTENSITY,
+            Self::Live => "paired_live_intensity",
+        }
+    }
+}
+
 fn tune_evidence(rank: Option<i32>) -> Result<Option<&'static str>> {
     Ok(match rank {
         Some(ARCHIVE_RANK) => Some("archive_gate"),
@@ -52,7 +84,7 @@ fn tune_evidence(rank: Option<i32>) -> Result<Option<&'static str>> {
 }
 
 fn reader(dir: &Path) -> Result<Option<Connection>> {
-    let path = dir.join(FILENAME);
+    let path = dir.join(DATABASE_FILE);
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -112,7 +144,7 @@ fn wait_for_sqlite_lock(attempt: i32) -> bool {
 /// Use a separate, persistent file: closing an unrelated descriptor on the
 /// database inode itself can release SQLite's process-owned POSIX locks.
 fn write(dir: &Path, action: impl FnOnce(&Transaction<'_>) -> Result<bool>) -> Result<()> {
-    let path = dir.join(FILENAME);
+    let path = dir.join(DATABASE_FILE);
     let folder = path.parent().expect("database has a directory");
     fs::create_dir_all(folder)?;
     let lock_path = folder.join("writer.lock");
@@ -176,9 +208,15 @@ fn validate_id(id: &str, ms: u64) -> Result<()> {
     Ok(())
 }
 
-/// Return a canonical row ID proven by full Redis tuples. Neither the target
-/// millisecond nor an identical tune value is sufficient evidence for a join.
-fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Option<String>> {
+enum PositionMatch {
+    None,
+    Exact(String, usize),
+    Ambiguous,
+    Conflicting,
+}
+
+/// A join requires a shared immutable position tuple and no conflicting BPMs.
+fn position_match(tx: &Transaction<'_>, id: &str, encoded: &str) -> Result<PositionMatch> {
     let mut candidates = BTreeSet::<String>::new();
     if let Some(prev) = tx
         .query_row("SELECT id FROM aliases WHERE alias=?", [id], |r| r.get(0))
@@ -186,34 +224,40 @@ fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Opt
     {
         candidates.insert(prev);
     }
-    let encoded = serde_json::to_string(keys)?;
     let mut find = tx.prepare_cached(
         "SELECT DISTINCT p.id FROM json_each(?1) e JOIN positions p
          ON p.name=e.key AND p.source_key=json_extract(e.value,'$[0]') AND p.entry_id=json_extract(e.value,'$[1]')")?;
-    for candidate in find.query_map([&encoded], |r| r.get(0))? {
+    for candidate in find.query_map([encoded], |r| r.get(0))? {
         candidates.insert(candidate?);
     }
-    ensure!(
-        candidates.len() <= 1,
-        "ambiguous position evidence for {id}"
-    );
-    let canonical = match candidates.pop_first() {
-        Some(canonical) => {
-            let (overlap, conflicts): (i64, i64) = tx.query_row(
-                "SELECT count(*),
-                        coalesce(sum(p.source_key != json_extract(e.value, '$[0]')
-                                  OR p.entry_id != json_extract(e.value, '$[1]')), 0)
-                 FROM json_each(?1) e JOIN positions p ON p.name=e.key AND p.id=?2",
-                params![encoded, canonical],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            ensure!(
-                overlap > 0 && conflicts == 0,
-                "conflicting acquisition position evidence for {id}"
-            );
-            canonical
-        }
-        None => {
+    if candidates.len() > 1 {
+        return Ok(PositionMatch::Ambiguous);
+    }
+    let Some(canonical) = candidates.pop_first() else {
+        return Ok(PositionMatch::None);
+    };
+    let (overlap, conflicts): (usize, usize) = tx.query_row(
+        "SELECT count(*),
+                coalesce(sum(p.source_key != json_extract(e.value, '$[0]')
+                          OR p.entry_id != json_extract(e.value, '$[1]')), 0)
+         FROM json_each(?1) e JOIN positions p ON p.name=e.key AND p.id=?2",
+        params![encoded, canonical],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if overlap > 0 && conflicts == 0 {
+        PositionMatch::Exact(canonical, overlap)
+    } else {
+        PositionMatch::Conflicting
+    })
+}
+
+fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Option<String>> {
+    let encoded = serde_json::to_string(keys)?;
+    let canonical = match position_match(tx, id, &encoded)? {
+        PositionMatch::Exact(canonical, _) => canonical,
+        PositionMatch::Ambiguous => bail!("ambiguous position evidence for {id}"),
+        PositionMatch::Conflicting => bail!("conflicting acquisition position evidence for {id}"),
+        PositionMatch::None => {
             let oldest: Option<(u64, String)> = tx
                 .query_row(
                     "SELECT source_ms,id FROM shots WHERE evidence IS NOT NULL
@@ -246,6 +290,66 @@ fn associate(tx: &Transaction<'_>, id: &str, ms: u64, keys: &Keys) -> Result<Opt
     Ok(Some(canonical))
 }
 
+pub(in crate::tune) struct RecordedEarly {
+    pub id: String,
+    pub source_time_ms: u64,
+    pub matched_sources: usize,
+    pub sha256: String,
+    pub trajectory: EarlyTuneTrajectory,
+}
+
+/// Read the published live 37-window fit when archive and live position tuples agree.
+pub(in crate::tune) fn recorded_early(
+    dir: &Path,
+    archive_id: &str,
+    sources: &[SourceProvenance],
+) -> Result<Option<RecordedEarly>> {
+    let Some(mut db) = reader(dir)? else {
+        return Ok(None);
+    };
+    let tx = db.transaction()?;
+    if !has_table(&tx, "injection_profiles")? {
+        return Ok(None);
+    }
+    let keys = position_keys(sources)?;
+    let encoded = serde_json::to_string(&keys)?;
+    let PositionMatch::Exact(id, matched_sources) = position_match(&tx, archive_id, &encoded)?
+    else {
+        return Ok(None);
+    };
+    let recorded_sources: usize =
+        tx.query_row("SELECT count(*) FROM positions WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })?;
+    if matched_sources != keys.len() || matched_sources != recorded_sources {
+        return Ok(None);
+    }
+    let recorded: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT shots.source_ms, p.payload FROM shots JOIN injection_profiles p USING(id)
+             WHERE shots.id=?1 AND p.algorithm=?2 AND p.rank=?3",
+            params![id, EARLY_TUNE_ALGORITHM, LIVE_RANK],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((source_time_ms, payload)) = recorded else {
+        return Ok(None);
+    };
+    ensure!(
+        payload.len() <= 64 * 1024,
+        "early tune payload exceeds 64 KiB"
+    );
+    let trajectory = serde_json::from_str(&payload)?;
+    encode_early_tunes(&trajectory)?;
+    Ok(Some(RecordedEarly {
+        id,
+        source_time_ms,
+        matched_sources,
+        sha256: format!("{:x}", Sha256::digest(payload)),
+        trajectory,
+    }))
+}
+
 fn trim(tx: &Transaction<'_>, beam: bool) -> Result<()> {
     let sql = if beam {
         "DELETE FROM shots WHERE id IN (SELECT id FROM shots WHERE evidence IS NOT NULL ORDER BY source_ms DESC,id DESC LIMIT -1 OFFSET ?)"
@@ -274,12 +378,35 @@ fn store_injection_profile(
     tx: &Transaction<'_>,
     id: &str,
     algorithm: &str,
-    rank: i32,
+    evidence: ProfileEvidence,
     payload: &str,
 ) -> Result<usize> {
     tx.execute(INJECTION_PROFILE_SCHEMA, [])?;
+    tx.execute(PAIRED_PROFILE_SCHEMA, [])?;
+    let rank = match evidence {
+        ProfileEvidence::ArchivePaired | ProfileEvidence::ExtendedGate => {
+            let payload = if evidence == ProfileEvidence::ExtendedGate {
+                merge_partial_recovery(tx, id, algorithm, payload)?
+            } else {
+                Cow::Borrowed(payload)
+            };
+            return Ok(tx.execute(
+                "INSERT INTO archive_paired_profiles(id,algorithm,payload,evidence)
+                 SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(
+                    SELECT 1 FROM injection_profiles WHERE id=?1 AND algorithm=?2 AND rank=2)
+                 ON CONFLICT(id,algorithm) DO UPDATE SET payload=excluded.payload,evidence=excluded.evidence
+                 WHERE (archive_paired_profiles.evidence=excluded.evidence OR excluded.evidence='archive_paired_intensity')
+                    AND (archive_paired_profiles.payload IS NOT excluded.payload OR archive_paired_profiles.evidence != excluded.evidence)",
+                params![id, algorithm, payload, evidence.label()],
+            )?);
+        }
+        ProfileEvidence::Gate => ARCHIVE_RANK,
+        ProfileEvidence::Live => LIVE_RANK,
+    };
     Ok(tx.execute(
-        "INSERT INTO injection_profiles(id,algorithm,rank,payload) VALUES(?1,?2,?3,?4)
+        "INSERT INTO injection_profiles(id,algorithm,rank,payload)
+         SELECT ?1,?2,?3,?4 WHERE ?3=2 OR NOT EXISTS(
+            SELECT 1 FROM archive_paired_profiles WHERE id=?1 AND algorithm=?2)
          ON CONFLICT(id,algorithm) DO UPDATE SET rank=excluded.rank,payload=excluded.payload
          WHERE injection_profiles.rank <= excluded.rank
            AND (injection_profiles.rank != excluded.rank
@@ -288,13 +415,49 @@ fn store_injection_profile(
     )?)
 }
 
+/// A later scan may find fewer exact Redis entries. Keep the previously
+/// verified fit when its qualified BPM count is equal or greater.
+fn merge_partial_recovery<'a>(
+    tx: &Transaction<'_>,
+    id: &str,
+    algorithm: &str,
+    payload: &'a str,
+) -> Result<Cow<'a, str>> {
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM archive_paired_profiles WHERE id=? AND algorithm=? AND evidence=?",
+            params![id, algorithm, EXTENDED_ARCHIVE_GATE],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(Cow::Borrowed(payload));
+    };
+    if previous == payload {
+        return Ok(Cow::Borrowed(payload));
+    }
+    let old: EarlyTuneTrajectory = serde_json::from_str(&previous)?;
+    let mut new: EarlyTuneTrajectory = serde_json::from_str(payload)?;
+    for (plane, next) in &mut new {
+        for (point, prior) in next
+            .iter_mut()
+            .zip(old.get(plane).context("missing archived fit plane")?)
+        {
+            if prior.n_channels.is_some() && prior.n_channels >= point.n_channels {
+                *point = prior.clone();
+            }
+        }
+    }
+    Ok(Cow::Owned(encode_early_tunes(&new)?))
+}
+
 fn store_summary(
     tx: &Transaction<'_>,
     id: &str,
     injection: &InjectionResult,
-    rank: i32,
+    evidence: ProfileEvidence,
 ) -> Result<usize> {
-    if tune_evidence(Some(rank))? != Some(injection.beam_evidence.as_str()) {
+    if injection.beam_evidence != evidence.label() {
         return Ok(0);
     }
     match injection.algorithm.as_str() {
@@ -302,13 +465,21 @@ fn store_summary(
             tx,
             id,
             ALGORITHM,
-            rank,
+            evidence,
             &serde_json::to_string(&short_tunes(injection))?,
         ),
-        LEGACY_ALGORITHM => Ok(tx.execute(
+        LEGACY_ALGORITHM if evidence != ProfileEvidence::ArchivePaired => Ok(tx.execute(
             "UPDATE shots SET summary=?2,summary_rank=?3
              WHERE id=?1 AND summary_rank<=?3 AND (summary IS NOT ?2 OR summary_rank!=?3)",
-            params![id, serde_json::to_string(&short_tunes(injection))?, rank],
+            params![
+                id,
+                serde_json::to_string(&short_tunes(injection))?,
+                if evidence == ProfileEvidence::Live {
+                    LIVE_RANK
+                } else {
+                    ARCHIVE_RANK
+                }
+            ],
         )?),
         _ => Ok(0),
     }
@@ -317,9 +488,10 @@ fn store_summary(
 fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> Result<()> {
     validate_id(&shot.id, shot.source_time_ms)?;
     let keys = position_keys(&shot.sources)?;
-    let rank = match shot.orbit_evidence.as_str() {
-        "archive_gate" => ARCHIVE_RANK,
-        "live_paired_intensity" => LIVE_RANK,
+    let evidence = match shot.orbit_evidence.as_str() {
+        "archive_gate" => ProfileEvidence::Gate,
+        ARCHIVE_PAIRED_INTENSITY => ProfileEvidence::ArchivePaired,
+        "live_paired_intensity" => ProfileEvidence::Live,
         _ => bail!("unrecognized recent orbit beam evidence"),
     };
     let (width, orbit) = encode_orbit(shot)?;
@@ -330,7 +502,24 @@ fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> R
             "injection and orbit identities differ"
         );
     }
-    let early = early.map(encode_early_tunes).transpose()?;
+    let early = early
+        .map(|trajectory| -> Result<_> {
+            let extended = trajectory
+                .values()
+                .flatten()
+                .any(|p| p.beam_evidence.is_some());
+            ensure!(
+                !extended || evidence == ProfileEvidence::Gate,
+                "unexpected mixed archive provenance"
+            );
+            let rank = if extended {
+                ProfileEvidence::ExtendedGate
+            } else {
+                evidence
+            };
+            Ok((encode_early_tunes(trajectory)?, rank))
+        })
+        .transpose()?;
     write(dir, |tx| {
         let Some(id) = associate(tx, &shot.id, shot.source_time_ms, &keys)? else {
             return Ok(false);
@@ -340,16 +529,16 @@ fn upsert(dir: &Path, shot: &BeamShot, early: Option<&EarlyTuneTrajectory>) -> R
              WHERE id=?1
              AND (evidence IS NULL OR (calibration IS NULL AND ?3 IS NOT NULL)
                   OR ((calibration IS NULL)=(?3 IS NULL)
-                      AND (?2='live_paired_intensity' OR evidence='archive_gate')))
+                      AND (?2='live_paired_intensity' OR evidence='archive_gate' OR evidence=?2)))
              AND (evidence IS NOT ?2 OR calibration IS NOT ?3 OR layout IS NOT ?4 OR orbit IS NOT ?6)",
             params![id, shot.orbit_evidence, shot.calibration_sha256, layout, width, orbit],
         )?;
         let tune_changed = match &shot.injection {
-            Some(injection) => store_summary(tx, &id, injection, rank)?,
+            Some(injection) => store_summary(tx, &id, injection, evidence)?,
             None => 0,
         };
-        let early_changed = if let Some(trajectory) = early {
-            store_injection_profile(tx, &id, EARLY_TUNE_ALGORITHM, rank, &trajectory)?
+        let early_changed = if let Some((trajectory, early_evidence)) = early {
+            store_injection_profile(tx, &id, EARLY_TUNE_ALGORITHM, early_evidence, &trajectory)?
         } else {
             0
         };
@@ -377,7 +566,11 @@ fn encode_early_tunes(trajectory: &EarlyTuneTrajectory) -> Result<String> {
                     && point.turn_stop_1 == start + EARLY_TUNE_WINDOW_TURNS - 1
                     && point
                         .q
-                        .is_none_or(|q| (0.0..=1.0).contains(&q) && point.reasons.is_empty()),
+                        .is_none_or(|q| (0.0..=1.0).contains(&q) && point.reasons.is_empty())
+                    && matches!(
+                        (point.beam_evidence.as_deref(), point.n_channels),
+                        (None, None) | (Some(ARCHIVE_PAIRED_INTENSITY), Some(20..=60))
+                    ),
                 "invalid early tune window on {plane} at turn {start}"
             );
         }
@@ -417,7 +610,7 @@ pub fn update_trajectory(dir: &Path, result: &TuneResult) -> Result<()> {
                     && v.beam_evidence == "paired_live_intensity"
             })
         {
-            store_summary(tx, &id, inj, LIVE_RANK)?;
+            store_summary(tx, &id, inj, ProfileEvidence::Live)?;
         }
         trim(tx, false)?;
         let visible: bool = tx.query_row(
@@ -456,7 +649,49 @@ fn empty_page(limit: usize, slice: &str, known: Option<&str>) -> Read {
     })
 }
 
+fn preferred_profile<'a>(
+    current: (Option<&'a str>, Option<i32>, &'static str),
+    legacy: (Option<&'a str>, Option<i32>, &'static str),
+    paired_archive: (Option<&'a str>, Option<&str>),
+) -> Result<(&'a str, Option<&'static str>, Option<&'static str>)> {
+    if current.1 != Some(LIVE_RANK)
+        && let (Some(payload), Some(evidence)) = paired_archive
+    {
+        let evidence = match evidence {
+            ARCHIVE_PAIRED_INTENSITY => ARCHIVE_PAIRED_INTENSITY,
+            EXTENDED_ARCHIVE_GATE => EXTENDED_ARCHIVE_GATE,
+            _ => bail!("unknown archived injection evidence"),
+        };
+        return Ok((payload, Some(current.2), Some(evidence)));
+    }
+    for (payload, rank, algorithm) in [current, legacy] {
+        if let Some(payload) = payload {
+            return Ok((payload, Some(algorithm), tune_evidence(rank)?));
+        }
+    }
+    Ok(("{}", None, None))
+}
+
 pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) -> Result<Read> {
+    read_query(dir, limit, orbit, known, false)
+}
+
+/// A standalone replay names an existing recording. Report an incorrect
+/// path or an uninitialized store instead of the live sidecar's cold-start page.
+pub fn read_saved(dir: &Path, limit: usize, orbit: OrbitSlice) -> Result<Page> {
+    match read_query(dir, limit, orbit, None, true)? {
+        Read::Page(page) => Ok(page),
+        Read::Unchanged(_) => unreachable!("a first read always returns a page"),
+    }
+}
+
+fn read_query(
+    dir: &Path,
+    limit: usize,
+    orbit: OrbitSlice,
+    known: Option<&str>,
+    require_saved: bool,
+) -> Result<Read> {
     ensure!(
         (1..=CAPACITY).contains(&limit),
         "limit must be 1 through 200"
@@ -468,19 +703,27 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
     } else {
         start.to_string()
     };
+    let unavailable = || {
+        ensure!(
+            !require_saved,
+            "No saved recent injection history at {}",
+            dir.join(DATABASE_FILE).display()
+        );
+        Ok(empty_page(limit, &slice, known))
+    };
     let Some(mut db) = reader(dir)? else {
-        return Ok(empty_page(limit, &slice, known));
+        return unavailable();
     };
     let tx = db.transaction()?;
     if !has_schema(&tx)? {
-        return Ok(empty_page(limit, &slice, known));
+        return unavailable();
     }
     let (epoch, count): (String, u64) = tx.query_row(
         "SELECT epoch,revision FROM meta WHERE singleton=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let revision = format!("{epoch}:{count}:{limit}:{slice}");
+    let revision = format!("{epoch}:{count}:{limit}:{slice}:paired-v1");
     if known == Some(&revision) {
         return Ok(Read::Unchanged(revision));
     }
@@ -502,14 +745,24 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
     } else {
         ("NULL,NULL,NULL,NULL", "")
     };
+    let has_paired = has_table(&tx, "archive_paired_profiles")?;
+    let (paired_columns, paired_joins) = if has_paired {
+        (
+            "paired_fixed.payload,paired_fixed.evidence,paired_early.payload,paired_early.evidence",
+            "LEFT JOIN archive_paired_profiles AS paired_fixed ON paired_fixed.id=shots.id AND paired_fixed.algorithm=?4
+             LEFT JOIN archive_paired_profiles AS paired_early ON paired_early.id=shots.id AND paired_early.algorithm=?5",
+        )
+    } else {
+        ("NULL,NULL,NULL,NULL", "")
+    };
     let mut stmt = tx.prepare(&format!(
-        "SELECT shots.id,source_ms,evidence,calibration,layout,summary,shots.trajectory,width,
+        "SELECT shots.id,source_ms,shots.evidence,calibration,layout,summary,shots.trajectory,width,
                 substr(orbit,1+?1*width*4,?2*width*4),summary_rank,{legacy_early_columns},
-                {profile_columns}
-         FROM shots {legacy_early_join} {profile_joins} WHERE evidence IS NOT NULL
+                {profile_columns},{paired_columns}
+         FROM shots {legacy_early_join} {profile_joins} {paired_joins} WHERE shots.evidence IS NOT NULL
          ORDER BY source_ms DESC,shots.id DESC LIMIT ?3"
     ))?;
-    let mut rows = if has_profiles {
+    let mut rows = if has_profiles || has_paired {
         stmt.query(params![
             start,
             length,
@@ -525,14 +778,18 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
     let mut shots = Vec::new();
     while let Some(row) = rows.next()? {
         let layout: Layout = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
-        let (summary, fixed_algorithm, fixed_rank) =
-            if let Some(summary) = row.get_ref(13)?.as_str_or_null()? {
-                (summary, Some(ALGORITHM), row.get(12)?)
-            } else if let Some(summary) = row.get_ref(5)?.as_str_or_null()? {
-                (summary, Some(LEGACY_ALGORITHM), row.get(9)?)
-            } else {
-                ("{}", None, None)
-            };
+        let (summary, fixed_algorithm, fixed_evidence) = preferred_profile(
+            (row.get_ref(13)?.as_str_or_null()?, row.get(12)?, ALGORITHM),
+            (
+                row.get_ref(5)?.as_str_or_null()?,
+                row.get(9)?,
+                LEGACY_ALGORITHM,
+            ),
+            (
+                row.get_ref(16)?.as_str_or_null()?,
+                row.get_ref(17)?.as_str_or_null()?,
+            ),
+        )?;
         let mut tunes: ByPlane<ShortTune> = serde_json::from_str(summary)?;
         let mut trajectories: ByPlane<Trajectory> =
             serde_json::from_str(row.get_ref(6)?.as_str_or_null()?.unwrap_or("{}"))?;
@@ -541,15 +798,36 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
             (1..=120).contains(&width) && layout.values().map(Vec::len).sum::<usize>() == width,
             "invalid recent history width"
         );
-        let (values, counts) = project_orbit(row.get_ref(8)?.as_blob()?, width, length)?;
-        let (early, early_algorithm, early_rank) =
-            if let Some(early) = row.get_ref(15)?.as_str_or_null()? {
-                (early, Some(EARLY_TUNE_ALGORITHM), row.get(14)?)
-            } else if let Some(early) = row.get_ref(11)?.as_str_or_null()? {
-                (early, Some(LEGACY_EARLY_TUNE_ALGORITHM), row.get(10)?)
-            } else {
-                ("{}", None, None)
-            };
+        let (mut values, mut counts) = project_orbit(row.get_ref(8)?.as_blob()?, width, length)?;
+        let orbit_evidence: String = row.get(2)?;
+        // Legacy orbit blobs included HP201 under the ring-wide witness gate.
+        // Retain the physical slot, but publish it only with per-BPM evidence.
+        if !matches!(
+            orbit_evidence.as_str(),
+            ARCHIVE_PAIRED_INTENSITY | "live_paired_intensity"
+        ) && let Some(i) = layout
+            .get("H")
+            .and_then(|ids| ids.iter().position(|b| b == "HP201"))
+        {
+            values[i] = None;
+            counts[i] = 0;
+        }
+        let (early, early_algorithm, early_evidence) = preferred_profile(
+            (
+                row.get_ref(15)?.as_str_or_null()?,
+                row.get(14)?,
+                EARLY_TUNE_ALGORITHM,
+            ),
+            (
+                row.get_ref(11)?.as_str_or_null()?,
+                row.get(10)?,
+                LEGACY_EARLY_TUNE_ALGORITHM,
+            ),
+            (
+                row.get_ref(18)?.as_str_or_null()?,
+                row.get_ref(19)?.as_str_or_null()?,
+            ),
+        )?;
         let mut early: EarlyTuneTrajectory = serde_json::from_str(early)?;
         let mut values = values.into_iter();
         let mut counts = counts.into_iter();
@@ -584,12 +862,12 @@ pub fn read(dir: &Path, limit: usize, orbit: OrbitSlice, known: Option<&str>) ->
         shots.push(Shot {
             id: row.get(0)?,
             source_time_ms: row.get(1)?,
-            orbit_evidence: row.get(2)?,
+            orbit_evidence,
             calibration_sha256: row.get(3)?,
             fixed_tune_algorithm: fixed_algorithm,
-            fixed_tune_evidence: tune_evidence(fixed_rank)?,
+            fixed_tune_evidence: fixed_evidence,
             early_tune_algorithm: early_algorithm,
-            early_tune_evidence: tune_evidence(early_rank)?,
+            early_tune_evidence: early_evidence,
             planes,
         });
         layouts.push(layout);
@@ -654,4 +932,89 @@ fn project_orbit(
         .map(|(total, &count)| (count > 0).then(|| (total / f64::from(count)) as f32))
         .collect();
     Ok((mean, counts))
+}
+
+#[cfg(test)]
+mod recorded_lookup_tests {
+    use super::*;
+    use crate::tune::injection::{
+        EARLY_TUNE_FIRST_TURN, EARLY_TUNE_STEP_TURNS, EARLY_TUNE_WINDOW_TURNS,
+    };
+
+    #[test]
+    fn recorded_trajectory_requires_exact_position_tuples_without_conflicts() {
+        let state = tempfile::tempdir().unwrap();
+        let target = 1_800_000_000_000_u64;
+        let archive_id = format!("spill_{target}");
+        let source = |id: &str, sequence: u64| SourceProvenance {
+            id: id.into(),
+            source_key: format!("{{BPM}}:{id}:POSITION_RAW_R"),
+            source_stream_id: format!("{target}-{sequence}"),
+            intensity_stream_id: None,
+            sample_count: 30_000,
+            intensity_sample_count: None,
+        };
+        let live_sources = [source("HP101", 10), source("VP102", 11)];
+        let points = |q| {
+            (0..crate::tune::archived::FIT_COUNT)
+                .map(|i| {
+                    let start = EARLY_TUNE_FIRST_TURN + i * EARLY_TUNE_STEP_TURNS;
+                    EarlyTunePoint {
+                        turn_start_1: start,
+                        turn_stop_1: start + EARLY_TUNE_WINDOW_TURNS - 1,
+                        q: Some(q),
+                        beam_evidence: None,
+                        n_channels: None,
+                        reasons: Vec::new(),
+                    }
+                })
+                .collect()
+        };
+        let trajectory = BTreeMap::from([("H".into(), points(0.651)), ("V".into(), points(0.718))]);
+        let payload = encode_early_tunes(&trajectory).unwrap();
+        write(state.path(), |tx| {
+            let id = associate(tx, "live-id", target, &position_keys(&live_sources)?)?.unwrap();
+            store_injection_profile(
+                tx,
+                &id,
+                EARLY_TUNE_ALGORITHM,
+                ProfileEvidence::Live,
+                &payload,
+            )?;
+            Ok(true)
+        })
+        .unwrap();
+
+        let recorded = recorded_early(state.path(), &archive_id, &live_sources)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.id, "live-id");
+        assert_eq!(recorded.matched_sources, 2);
+        assert_eq!(recorded.trajectory, trajectory);
+        assert!(
+            recorded_early(state.path(), &archive_id, &live_sources[..1])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recorded_early(state.path(), &archive_id, &[source("HP101", 12)])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recorded_early(
+                state.path(),
+                &archive_id,
+                &[source("HP101", 10), source("VP102", 12)]
+            )
+            .unwrap()
+            .is_none()
+        );
+        let db = reader(state.path()).unwrap().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM aliases", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }

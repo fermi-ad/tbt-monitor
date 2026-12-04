@@ -16,13 +16,16 @@ use super::{
     ArchiveRecord, Catalog, DEADLINE, MAX_RECEIPT_BYTES, PositionManifest, Receipt, ReplayOptions,
     ReplayQueue, archive_time, read_json, retrieve_archive,
 };
-use crate::archive::gate::{BeamEvidence, qualify_periodic_history, qualify_state_history};
+use crate::archive::gate::{
+    BeamEvidence, EarlyIntensityEvidence, SourceIntensitySupport, qualify_periodic_history,
+    qualify_state_history,
+};
 use crate::archive::runtime::{ArchivePolicy, waveform_mode_interval};
-use crate::archive::storage::verify_archive_prefixes;
+use crate::archive::storage::{early_intensity_evidence, verify_archive_prefixes};
 use crate::tune::history::{self, GetError};
 use crate::tune::recent::{self, BeamShot, MAX_ORBIT_TURN};
 use crate::tune::recent_feed::{OrbitCalibration, bpm_layout};
-use crate::tune::runtime::{Source, SourceConfig, atomic_json};
+use crate::tune::runtime::{SourceConfig, atomic_json};
 use crate::tune::{
     InjectionModes, SourceProvenance, SpillInput, TraceInput, TuneResult, injection,
 };
@@ -53,6 +56,9 @@ pub struct SeedOptions {
     archive_known_hosts: Option<PathBuf>,
     #[arg(long, default_value = "/tmp")]
     work_dir: PathBuf,
+    /// For legacy archives, recover exact original raw-intensity partners still retained by Redis.
+    #[arg(long)]
+    recover_exact_intensity: bool,
     /// Retained archive horizon. 200 is the client maximum.
     #[arg(long, default_value_t = 200, value_parser=clap::value_parser!(u16).range(1..=200))]
     limit: u16,
@@ -70,9 +76,9 @@ struct Checkpoint {
     profile: String,
 }
 
-struct Item {
-    record: ArchiveRecord,
-    receipt: Receipt,
+pub(super) struct Item {
+    pub(super) record: ArchiveRecord,
+    pub(super) receipt: Receipt,
     path: Option<PathBuf>,
 }
 
@@ -117,36 +123,10 @@ fn local_items(paths: &[PathBuf], limit: usize) -> Result<Vec<Item>> {
         paths.len() <= CAPACITY,
         "at most 200 local archives per pass"
     );
-    let mut items = Vec::new();
-    for path in paths {
-        let receipt_path = path.with_extension("zst.receipt.json");
-        let file = File::open(&receipt_path)
-            .with_context(|| format!("open {}", receipt_path.display()))?;
-        let receipt: Receipt = read_json(file, MAX_RECEIPT_BYTES, "archive receipt")?;
-        let target_ms = archive_time(&receipt.event_id)?;
-        ensure!(
-            target_ms == receipt.target_ms
-                && path.file_name().and_then(|s| s.to_str())
-                    == Some(&format!("{}.tar.zst", receipt.event_id)),
-            "archive filename or time disagrees with receipt"
-        );
-        let record = ArchiveRecord {
-            event_id: receipt.event_id.clone(),
-            target_ms,
-            relative_path: receipt.relative_path.clone(),
-            bytes: receipt.bytes,
-            sha256: receipt.sha256.clone(),
-            capture_status: receipt.capture_status.clone(),
-            transfer_state: "verified".into(),
-            remote_path: Some(receipt.remote_path.clone()),
-        };
-        receipt.validate(&record)?;
-        items.push(Item {
-            record,
-            receipt,
-            path: Some(path.clone()),
-        });
-    }
+    let mut items = paths
+        .iter()
+        .map(|path| local_item(path))
+        .collect::<Result<Vec<_>>>()?;
     items.sort_by_key(|item| std::cmp::Reverse(item.record.target_ms));
     ensure!(
         items
@@ -158,9 +138,67 @@ fn local_items(paths: &[PathBuf], limit: usize) -> Result<Vec<Item>> {
     Ok(items)
 }
 
+pub(super) fn local_item(path: &Path) -> Result<Item> {
+    let receipt_path = path.with_extension("zst.receipt.json");
+    let file =
+        File::open(&receipt_path).with_context(|| format!("open {}", receipt_path.display()))?;
+    let receipt: Receipt = read_json(file, MAX_RECEIPT_BYTES, "archive receipt")?;
+    let target_ms = archive_time(&receipt.event_id)?;
+    ensure!(
+        target_ms == receipt.target_ms
+            && path.file_name().and_then(|s| s.to_str())
+                == Some(&format!("{}.tar.zst", receipt.event_id)),
+        "archive filename or time disagrees with receipt"
+    );
+    let record = ArchiveRecord {
+        event_id: receipt.event_id.clone(),
+        target_ms,
+        relative_path: receipt.relative_path.clone(),
+        bytes: receipt.bytes,
+        sha256: receipt.sha256.clone(),
+        capture_status: receipt.capture_status.clone(),
+        transfer_state: "verified".into(),
+        remote_path: Some(receipt.remote_path.clone()),
+    };
+    receipt.validate(&record)?;
+    Ok(Item {
+        record,
+        receipt,
+        path: Some(path.to_owned()),
+    })
+}
+
+pub(super) struct VerifiedPrefixes {
+    pub(super) manifest: Value,
+    pub(super) samples: BTreeMap<String, Vec<u8>>,
+}
+
+pub(super) fn verified_prefixes(
+    path: &Path,
+    target_ms: u64,
+    sha256: &str,
+    manifest_sha256: &str,
+    receipt: Option<&Receipt>,
+) -> Result<VerifiedPrefixes> {
+    let (mut proof, samples) = verify_archive_prefixes(path, MAX_ORBIT_TURN)?;
+    ensure!(
+        proof["sha256"] == sha256
+            && proof["manifest_sha256"] == manifest_sha256
+            && proof["target_ms"] == target_ms
+            && receipt.is_none_or(|r| {
+                proof["bytes"] == r.bytes && proof["capture_status"] == r.capture_status
+            }),
+        "archive bytes disagree with verified receipt"
+    );
+    Ok(VerifiedPrefixes {
+        manifest: proof["manifest"].take(),
+        samples,
+    })
+}
+
 /// Reverify the original collector's mode histories. A missing legacy proof
 /// cannot establish an injection for this display.
-fn checked_modes(manifest: &PositionManifest) -> Result<InjectionModes> {
+pub(super) fn checked_modes(manifest: &PositionManifest) -> Result<InjectionModes> {
     ensure!(
         manifest.mode_evidence["qualified"] == true,
         "archive mode is unqualified"
@@ -206,23 +244,75 @@ fn checked_modes(manifest: &PositionManifest) -> Result<InjectionModes> {
     Ok(modes)
 }
 
+pub(super) enum ArchiveIntensity {
+    Gate,
+    Paired(EarlyIntensityEvidence),
+    Partial(EarlyIntensityEvidence),
+}
+
+impl ArchiveIntensity {
+    pub(super) fn recovered(recovery: super::exact_pairs::Recovery) -> (Self, bool) {
+        // Persist independently verified sources even if another board needs
+        // a retry. A later scan may run after those Redis entries expire.
+        let method = match (recovery.evidence, recovery.complete) {
+            (Some(pairs), true) => Self::Paired(pairs),
+            (Some(pairs), false) => Self::Partial(pairs),
+            (None, _) => Self::Gate,
+        };
+        (method, recovery.retry)
+    }
+
+    pub(super) fn source(&self, id: &str, entry: &str) -> Option<&SourceIntensitySupport> {
+        match self {
+            Self::Paired(p) | Self::Partial(p) => p.recorded_source(id, entry),
+            Self::Gate => None,
+        }
+    }
+}
+
+struct SeededShot {
+    shot: BeamShot,
+    early: injection::EarlyTuneTrajectory,
+    retry_exact_reads: bool,
+}
+
+impl SeededShot {
+    fn publish(&self, state: &Path) -> Result<()> {
+        recent::upsert_shot_with_early(state, &self.shot, &self.early)?;
+        // Only a completed scan may advance the durable archive checkpoint.
+        ensure!(
+            !self.retry_exact_reads,
+            "exact intensity retrieval had a transient failure"
+        );
+        Ok(())
+    }
+}
+
 fn build_shot(
     path: &Path,
     item: &Item,
-    sources: &[Source],
+    inventory: &SourceConfig,
     calibration: &OrbitCalibration,
-) -> Result<(BeamShot, injection::EarlyTuneTrajectory)> {
-    let (mut proof, mut prefixes) = verify_archive_prefixes(path, MAX_ORBIT_TURN)?;
-    ensure!(
-        proof["bytes"] == item.receipt.bytes
-            && proof["sha256"] == item.receipt.sha256
-            && proof["manifest_sha256"] == item.receipt.manifest_sha256
-            && proof["target_ms"] == item.record.target_ms
-            && proof["capture_status"] == item.record.capture_status,
-        "archive bytes disagree with verified receipt"
-    );
-    let manifest: PositionManifest = serde_json::from_value(proof["manifest"].take())?;
-    let mode_evidence = checked_modes(&manifest)?;
+    recover_exact_intensity: bool,
+) -> Result<SeededShot> {
+    let VerifiedPrefixes {
+        manifest: manifest_value,
+        samples: mut prefixes,
+    } = verified_prefixes(
+        path,
+        item.record.target_ms,
+        &item.receipt.sha256,
+        &item.receipt.manifest_sha256,
+        Some(&item.receipt),
+    )?;
+    let manifest = PositionManifest::deserialize(&manifest_value)?;
+    let paired = early_intensity_evidence(&manifest_value)?;
+    let mode_evidence = if paired.is_some() {
+        // The verifier rechecked the full waveform with its recorded mode policy.
+        InjectionModes::deserialize(&manifest.mode_evidence)?
+    } else {
+        checked_modes(&manifest)?
+    };
     let mut evidence = manifest.beam_evidence;
     if let Some(obj) = evidence.as_object_mut() {
         obj.entry("reason")
@@ -235,8 +325,21 @@ fn build_shot(
     );
     let lo = beam.window_start.context("missing beam window start")?;
     let hi = beam.window_end.context("missing beam window end")?;
-    let by_id: HashMap<_, _> = sources.iter().map(|s| (s.id.as_str(), s)).collect();
-    let bpms = bpm_layout(sources);
+    let (intensity, retry) = match paired {
+        Some(pairs) => (ArchiveIntensity::Paired(pairs), false),
+        None if recover_exact_intensity => {
+            let recovery = super::exact_pairs::recover(&manifest_value, inventory);
+            eprintln!("recent archive {}: {recovery}", item.record.event_id);
+            ArchiveIntensity::recovered(recovery)
+        }
+        None => (ArchiveIntensity::Gate, false),
+    };
+    let by_id: HashMap<_, _> = inventory
+        .sources
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let bpms = bpm_layout(&inventory.sources);
     let mut input = SpillInput {
         schema_version: 1,
         acquisition_id: item.record.event_id.clone(),
@@ -270,14 +373,24 @@ fn build_shot(
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
+        let support = intensity.source(&row.source_id, &row.stream_id);
+        let orbit_turns = match intensity {
+            ArchiveIntensity::Paired(_) => support.map_or(0, |s| s.turn_count()),
+            _ => hi,
+        };
         let mm = raw
             .iter()
             .copied()
-            .take(hi)
+            .take(orbit_turns)
             .enumerate()
             .skip(1)
             .map(|(turn, sample)| {
-                if turn >= lo {
+                let supported = if matches!(intensity, ArchiveIntensity::Paired(_)) {
+                    support.is_some_and(|s| s.turn_supported(turn) == Some(true))
+                } else {
+                    turn >= lo
+                };
+                if supported {
                     calibration
                         .position_mm(&row.source_id, &row.digitizer, sample)
                         .unwrap_or(f32::NAN)
@@ -294,8 +407,8 @@ fn build_shot(
             ring_order: source.ring_order,
             source_key: row.stream_key,
             source_stream_id: row.stream_id,
-            intensity_stream_id: None,
-            beam_threshold: source.beam_threshold,
+            intensity_stream_id: support.map(|s| s.intensity_stream_id().to_owned()),
+            beam_threshold: support.map_or(source.beam_threshold, |s| s.threshold()),
             samples: raw,
             intensity: None,
         };
@@ -315,19 +428,35 @@ fn build_shot(
             )
         })
         .collect();
-    let injection = Some(injection::measure_archive(&input, &beam));
-    let trajectory = injection::early_trajectory_archive(&input, &beam);
+    let (fixed, trajectory) = match &intensity {
+        ArchiveIntensity::Paired(pairs) => (
+            injection::measure_archive_paired(&input, pairs),
+            injection::early_trajectory_archive_paired(&input, pairs),
+        ),
+        ArchiveIntensity::Partial(subset) => (
+            injection::measure_archive(&input, &beam),
+            injection::extend_archive_trajectory(&input, &beam, subset),
+        ),
+        ArchiveIntensity::Gate => (
+            injection::measure_archive(&input, &beam),
+            injection::early_trajectory_archive(&input, &beam),
+        ),
+    };
     let shot = BeamShot {
         id: input.acquisition_id,
         source_time_ms: input.source_time_ms,
         sources: provenance,
-        orbit_evidence: "archive_gate".into(),
+        orbit_evidence: fixed.beam_evidence.clone(),
         calibration_sha256: (!calibration.sha256.is_empty()).then(|| calibration.sha256.clone()),
         bpms,
         positions,
-        injection,
+        injection: Some(fixed),
     };
-    Ok((shot, trajectory))
+    Ok(SeededShot {
+        shot,
+        early: trajectory,
+        retry_exact_reads: retry,
+    })
 }
 
 fn restore_trajectories(state: &Path, saved: &Path, seen: &mut HashMap<String, u64>) -> Result<()> {
@@ -393,7 +522,11 @@ pub fn run(options: SeedOptions) -> Result<()> {
     let mut seen = HashMap::new();
     let mut verified = Checkpoint::default();
     let seed_dir = options.state_dir.join("recent-injections");
-    let checkpoint = seed_dir.join("archive-seed.json");
+    let checkpoint = seed_dir.join(if options.recover_exact_intensity {
+        "archive-exact-intensity-seed.json"
+    } else {
+        "archive-seed.json"
+    });
     if checkpoint.exists() && seed_dir.join("history.sqlite").is_file() {
         verified = read_json(
             File::open(&checkpoint)?,
@@ -414,13 +547,13 @@ pub fn run(options: SeedOptions) -> Result<()> {
         file.take(65_537).read_to_end(&mut optics)?;
     }
     let profile = format!(
-        "{}:{}:orbit-through-{MAX_ORBIT_TURN}:{}:{}:{:x}:{:x}",
+        "{}:{}:archive-paired-v1:orbit-through-{MAX_ORBIT_TURN}:{}:{}:{:x}:{:x}",
         injection::ALGORITHM,
         injection::EARLY_TUNE_ALGORITHM,
         calibration.sha256,
         injection::OPTICS_TABLE_SHA256,
         Sha256::digest(&optics),
-        Sha256::digest(serde_json::to_vec(&inventory.sources)?)
+        Sha256::digest(serde_json::to_vec(&inventory)?)
     );
     if verified.profile != profile {
         verified.archives.clear();
@@ -473,9 +606,14 @@ pub fn run(options: SeedOptions) -> Result<()> {
                             path
                         }
                     };
-                    let (shot, early) =
-                        build_shot(&archive, &item, &inventory.sources, &calibration)?;
-                    recent::upsert_shot_with_early(&options.state_dir, &shot, &early)
+                    build_shot(
+                        &archive,
+                        &item,
+                        &inventory,
+                        &calibration,
+                        options.recover_exact_intensity,
+                    )?
+                    .publish(&options.state_dir)
                 })();
                 match seed {
                     Ok(()) => {
@@ -535,17 +673,24 @@ mod tests {
     use std::fs;
 
     fn fixture(root: &Path, invalid_mode: bool) -> (SeedOptions, PathBuf) {
-        let (mut manifest, payloads) = super::super::tests::archive_fixture(1024, true);
+        archive(root, invalid_mode, false)
+    }
+
+    fn archive(root: &Path, invalid_mode: bool, paired: bool) -> (SeedOptions, PathBuf) {
+        let (mut manifest, payloads) = super::super::tests::archive_fixture(1024, !paired);
         let target = manifest["target_ms"].as_u64().unwrap();
-        let survey = &manifest["stream_inventory"];
         let mut sources = Vec::new();
         let mut boards = BTreeMap::<String, Vec<Value>>::new();
-        for row in survey.as_array().unwrap() {
+        for row in manifest["stream_inventory"].as_array_mut().unwrap() {
+            row["source_endpoint"] = json!(format!(
+                "redis://{}:6379/0",
+                row["bpm_ip"].as_str().unwrap()
+            ));
             let id = row["source_id"].as_str().unwrap();
             let board = row["digitizer"].as_str().unwrap().to_owned();
             let source = json!({"id":id,"plane":row["plane"],"digitizer":board,"host":row["bpm_ip"],
                 "ring_order":row["ring_order"],"position_key":row["stream_key"],
-                "intensity_key":format!("{id}:INTENSITY"),"beam_threshold":200.0});
+                "intensity_key":format!("{{BPM}}:{id}:INTENSITY_RAW_R"),"beam_threshold":200.0});
             boards.entry(board).or_default().push(
                 json!({"name":id,"position_scaling":{"method":"linear","coeffs":[0.0,70.9,1.0]}}),
             );
@@ -584,6 +729,40 @@ mod tests {
             "digitizers":qualified});
         manifest["beam_evidence"]["window_start"] = json!(0);
         manifest["beam_evidence"]["window_end"] = json!(512);
+        if paired {
+            use crate::archive::gate::{EARLY_INTENSITY_VERSION, SourceIntensitySupport};
+            let mut masks = BTreeMap::new();
+            let mut partners = Vec::new();
+            for row in manifest["streams"].as_array().unwrap() {
+                let id = row["source_id"].as_str().unwrap();
+                let entry = row["stream_id"].as_str().unwrap();
+                let mut intensity = vec![201_f32; 1024];
+                if id == "HP201" {
+                    intensity.fill(200.0);
+                    intensity[799] = 201.0;
+                }
+                masks.insert(
+                    id,
+                    SourceIntensitySupport::from_raw(entry, entry, 200., &intensity).unwrap(),
+                );
+                let raw: Vec<_> = intensity.into_iter().flat_map(f32::to_le_bytes).collect();
+                partners.push(json!({"source_id":id, "stream_key":format!("{{BPM}}:{id}:INTENSITY_RAW_R"),
+                    "source_endpoint":row["source_endpoint"],"digitizer":row["digitizer"],
+                    "position_stream_id":entry,"stream_id":entry, "paired_by_exact_id":true,
+                    "qualified_for_gate":true, "qualified_prefix_samples":1024,"sample_count":1024,
+                    "payload_bytes":raw.len(),"beam_threshold":200.0,"checksum_sha256":format!("{:x}",Sha256::digest(&raw))}));
+            }
+            manifest["early_intensity_evidence"] =
+                json!({"version":EARLY_INTENSITY_VERSION,"sources":masks});
+            manifest["source_provenance"] = json!(partners);
+            let mode = &mut manifest["mode_evidence"];
+            mode["digitizer_stream_key"] = json!(crate::archive::runtime::MODE_KEY);
+            mode["global_source"] =
+                json!({"endpoint":"redis://global:6379/0","stream_key":"global-mode"});
+            mode["mode_guard_ms"] = json!(1000);
+            mode["mode_max_gap_ms"] = json!(2500);
+            mode["turn_period_us"] = json!(1.69);
+        }
         let mut catalog = Catalog::open(&root.join("catalog")).unwrap();
         let record = catalog
             .store_event(
@@ -618,6 +797,7 @@ mod tests {
             archive_identity_file: None,
             archive_known_hosts: None,
             work_dir: root.into(),
+            recover_exact_intensity: false,
             limit: 200,
             poll_seconds: 0,
         };
@@ -707,11 +887,11 @@ mod tests {
         let (options, archive) = fixture(tmp.path(), false);
         let mut items = local_items(&options.archive_file, 20).unwrap();
         let mut item = items.pop().unwrap();
-        let mut sources = SourceConfig::load(&options.sources).unwrap().sources;
+        let mut inventory = SourceConfig::load(&options.sources).unwrap();
         let calibration = OrbitCalibration::load(&options.orbit_calibration).unwrap();
-        sources[0].host = "other-board".into();
+        inventory.sources[0].host = "other-board".into();
         assert!(
-            build_shot(&archive, &item, &sources, &calibration)
+            build_shot(&archive, &item, &inventory, &calibration, false)
                 .err()
                 .unwrap()
                 .to_string()
@@ -719,11 +899,108 @@ mod tests {
         );
         item.receipt.manifest_sha256 = "0".repeat(64);
         assert!(
-            build_shot(&archive, &item, &sources, &calibration)
+            build_shot(&archive, &item, &inventory, &calibration, false)
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("verified receipt")
         );
+    }
+
+    #[test]
+    fn verified_paired_archive_masks_each_orbit_sample_and_identifies_both_tune_products() {
+        use crate::tune::AcceptedSpec;
+        use crate::tune::replay::{WorkerJob, analyze_archive};
+        let tmp = tempfile::tempdir().unwrap();
+        let (options, file) = archive(tmp.path(), false, true);
+        let state = options.state_dir.clone();
+        let item = local_items(&options.archive_file, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        run(options).unwrap();
+        let read =
+            |start, end| match recent::read(&state, 1, OrbitSlice::Range { start, end }, None)
+                .unwrap()
+            {
+                Read::Page(page) => page,
+                _ => panic!("expected orbit data"),
+            };
+        let range = read(799, 801);
+        let shot = &range.shots[0];
+        assert_eq!(shot.orbit_evidence, injection::ARCHIVE_PAIRED_INTENSITY);
+        assert_eq!(
+            shot.fixed_tune_evidence,
+            Some(injection::ARCHIVE_PAIRED_INTENSITY)
+        );
+        assert_eq!(
+            shot.early_tune_evidence,
+            Some(injection::ARCHIVE_PAIRED_INTENSITY)
+        );
+        let index = range.bpms["H"].iter().position(|id| id == "HP201").unwrap();
+        let hp101 = range.bpms["H"].iter().position(|id| id == "HP101").unwrap();
+        assert_eq!(shot.planes["H"].orbit_counts[hp101], 3);
+        assert_eq!(shot.planes["H"].orbit_counts[index], 1);
+        let raw = (std::f64::consts::TAU * 0.65 * 799. + 1.).sin() as f32;
+        assert_eq!(shot.planes["H"].orbit[index], Some(raw * 70.9));
+        for (start, end) in [(2, 512), (801, 1000)] {
+            let gap = read(start, end);
+            assert_eq!(gap.shots[0].planes["H"].orbit_counts[index], 0);
+            assert_eq!(gap.shots[0].planes["H"].orbit[index], None);
+        }
+        let job = WorkerJob {
+            archive: item.record,
+            manifest_sha256: item.receipt.manifest_sha256,
+            settings: AcceptedSpec {
+                revision: 1,
+                spec: Default::default(),
+            },
+            generation: 1,
+            recorded_sources: None,
+        };
+        let private = analyze_archive(&file, &tmp.path().join("private"), job).unwrap();
+        assert_eq!(
+            private.tune.injection.unwrap().beam_evidence,
+            injection::ARCHIVE_PAIRED_INTENSITY
+        );
+        assert!(
+            private
+                .tune
+                .planes
+                .values()
+                .flat_map(|p| &p.windows)
+                .all(|w| w.beam_fraction.is_none())
+        );
+    }
+
+    #[test]
+    fn transient_recovery_preserves_verified_peers_and_publishes_before_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (options, path) = fixture(tmp.path(), false);
+        let item = local_items(&options.archive_file, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let inventory = SourceConfig::load(&options.sources).unwrap();
+        let calibration = OrbitCalibration::load(&options.orbit_calibration).unwrap();
+        let mut seeded = build_shot(&path, &item, &inventory, &calibration, false).unwrap();
+        let entry = format!("{}-1", item.record.target_ms);
+        let mask = SourceIntensitySupport::from_raw(&entry, &entry, 200., &[201.; 1000]).unwrap();
+        let mut recovery = super::super::exact_pairs::Recovery::default();
+        recovery.evidence = EarlyIntensityEvidence::from_sources([("HP101".into(), mask)].into());
+        recovery.retry = true;
+        let (method, retry) = ArchiveIntensity::recovered(recovery);
+        assert!(matches!(method, ArchiveIntensity::Partial(_)));
+        assert_eq!(
+            method
+                .source("HP101", &entry)
+                .unwrap()
+                .window_supported(865, 128),
+            Some(true)
+        );
+        assert!(method.source("VP103", &entry).is_none());
+        seeded.retry_exact_reads = retry;
+        assert!(seeded.publish(&options.state_dir).is_err());
+        assert!(recent::contains_shot(&options.state_dir, &item.record.event_id).unwrap());
     }
 }

@@ -8,9 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-const GATE_VERSION: &str = "raw-intensity-fixed-pairs-v1";
+use super::SOURCE_COUNT;
+
+pub(crate) const GATE_VERSION: &str = "raw-intensity-fixed-pairs-v1";
 const QUALIFIED_MAX_TURNS: usize = 50_000;
 const MAX_TRACES: usize = 512;
 const MAX_PAIRS: usize = 512;
@@ -18,6 +21,243 @@ const MAX_PAIRS: usize = 512;
 // This counts intersections of 64-turn words, not just completed combinations.
 const MAX_SEARCH_WORDS: usize = 8_000_000;
 const MAX_MODE_SAMPLES: usize = 65_536;
+
+/// The archive retains threshold decisions for stored turns 1 through 1000.
+pub const EARLY_INTENSITY_TURNS: usize = 1000;
+pub const EARLY_INTENSITY_VERSION: &str = "raw-intensity-threshold-mask-v1";
+
+/// Beam evidence from one exact-ID raw intensity partner. Bit zero of the
+/// first byte corresponds to stored turn 1. A zero above-threshold bit is a
+/// measured weak turn unless the nonfinite mask marks the sample unavailable.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceIntensitySupport {
+    stream_id: String,
+    threshold: f64,
+    turn_count: usize,
+    #[serde(rename = "above_threshold_hex", serialize_with = "serialize_mask")]
+    above_threshold: Vec<u8>,
+    #[serde(
+        rename = "nonfinite_hex",
+        serialize_with = "serialize_mask",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    nonfinite: Vec<u8>,
+}
+
+fn serialize_mask<S: serde::Serializer>(mask: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(mask.len() * 2);
+    for byte in mask {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 15) as usize] as char);
+    }
+    serializer.serialize_str(&text)
+}
+
+fn decode_mask(text: &str, turns: usize) -> Result<Vec<u8>> {
+    ensure!(
+        text.len() == turns.div_ceil(8) * 2
+            && text
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "invalid early intensity mask length or hex encoding"
+    );
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !turns.is_multiple_of(8) {
+        ensure!(
+            bytes.last().is_some_and(|b| b >> (turns % 8) == 0),
+            "early intensity mask has set padding bits"
+        );
+    }
+    Ok(bytes)
+}
+
+fn canonical_stream_id(id: &str) -> bool {
+    let Some((ms, seq)) = id.split_once('-') else {
+        return false;
+    };
+    [ms, seq].iter().all(|&part| {
+        part.len() <= 20
+            && part
+                .parse::<u64>()
+                .is_ok_and(|value| value.to_string() == part)
+    })
+}
+
+impl SourceIntensitySupport {
+    /// Callers verify the original source, position/intensity payload lengths,
+    /// acquisition mode and (for recovered data) checksums before using this.
+    pub fn from_raw(
+        position_stream_id: &str,
+        intensity_stream_id: &str,
+        threshold: f64,
+        intensity: &[f32],
+    ) -> Option<Self> {
+        if position_stream_id != intensity_stream_id
+            || !canonical_stream_id(position_stream_id)
+            || !threshold.is_finite()
+            || threshold < 0.0
+            || intensity.is_empty()
+        {
+            return None;
+        }
+        let turn_count = intensity.len().min(EARLY_INTENSITY_TURNS);
+        let bytes = turn_count.div_ceil(8);
+        let mut above_threshold = vec![0; bytes];
+        let mut nonfinite = Vec::new();
+        for (turn, &sample) in intensity[..turn_count].iter().enumerate() {
+            let bit = 1 << (turn % 8);
+            if !sample.is_finite() {
+                if nonfinite.is_empty() {
+                    nonfinite.resize(bytes, 0);
+                }
+                nonfinite[turn / 8] |= bit;
+            } else if f64::from(sample) > threshold {
+                above_threshold[turn / 8] |= bit;
+            }
+        }
+        Some(Self {
+            stream_id: intensity_stream_id.into(),
+            threshold,
+            turn_count,
+            above_threshold,
+            nonfinite,
+        })
+    }
+
+    pub(super) fn from_archive(row: &serde_json::Value) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record<'a> {
+            stream_id: &'a str,
+            threshold: f64,
+            turn_count: usize,
+            above_threshold_hex: &'a str,
+            #[serde(default)]
+            nonfinite_hex: Option<&'a str>,
+        }
+        let wire = Record::deserialize(row)?;
+        ensure!(
+            (1..=EARLY_INTENSITY_TURNS).contains(&wire.turn_count)
+                && canonical_stream_id(wire.stream_id)
+                && wire.threshold.is_finite()
+                && wire.threshold >= 0.0,
+            "invalid early intensity source ID, threshold or turn count"
+        );
+        let above_threshold = decode_mask(wire.above_threshold_hex, wire.turn_count)?;
+        let nonfinite = match wire.nonfinite_hex {
+            Some(text) => decode_mask(text, wire.turn_count)?,
+            None => {
+                ensure!(
+                    row.get("nonfinite_hex").is_none(),
+                    "null early intensity nonfinite mask"
+                );
+                Vec::new()
+            }
+        };
+        ensure!(
+            above_threshold
+                .iter()
+                .zip(&nonfinite)
+                .all(|(a, b)| a & b == 0),
+            "nonfinite intensity marked above threshold"
+        );
+        Ok(Self {
+            stream_id: wire.stream_id.into(),
+            threshold: wire.threshold,
+            turn_count: wire.turn_count,
+            above_threshold,
+            nonfinite,
+        })
+    }
+
+    pub fn intensity_stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    pub fn threshold(&self) -> f64 {
+        self.threshold
+    }
+
+    pub fn turn_count(&self) -> usize {
+        self.turn_count
+    }
+
+    pub(super) fn mask_bytes(&self) -> usize {
+        self.above_threshold.len() + self.nonfinite.len()
+    }
+
+    /// Zero-based stored turn. Missing or nonfinite measurements return None.
+    pub fn turn_supported(&self, turn: usize) -> Option<bool> {
+        if turn >= self.turn_count {
+            return None;
+        }
+        let bit = 1 << (turn % 8);
+        if self
+            .nonfinite
+            .get(turn / 8)
+            .is_some_and(|byte| byte & bit != 0)
+        {
+            return None;
+        }
+        Some(self.above_threshold[turn / 8] & bit != 0)
+    }
+
+    /// An eligible window is fully measured, finite, and strictly above the
+    /// recorded threshold on at least 95% of its turns, as in the live fit.
+    pub fn window_supported(&self, start: usize, len: usize) -> Option<bool> {
+        let end = start.checked_add(len)?;
+        if len == 0 || end > self.turn_count {
+            return None;
+        }
+        let mut above = 0;
+        for turn in start..end {
+            above += usize::from(self.turn_supported(turn)?);
+        }
+        Some(above * 20 >= len * 19)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EarlyIntensityEvidence {
+    sources: BTreeMap<String, SourceIntensitySupport>,
+}
+
+impl EarlyIntensityEvidence {
+    pub fn from_sources(sources: BTreeMap<String, SourceIntensitySupport>) -> Option<Self> {
+        if !(1..=SOURCE_COUNT).contains(&sources.len())
+            || sources.keys().any(|id| id.is_empty() || id.len() > 64)
+        {
+            return None;
+        }
+        Some(Self { sources })
+    }
+
+    /// Use the capture-time threshold when replay has only the verified manifest.
+    pub fn recorded_source(
+        &self,
+        id: &str,
+        position_stream_id: &str,
+    ) -> Option<&SourceIntensitySupport> {
+        self.sources
+            .get(id)
+            .filter(|proof| proof.stream_id == position_stream_id)
+    }
+
+    /// A differently configured threshold requires the original intensity samples.
+    pub fn source(
+        &self,
+        id: &str,
+        position_stream_id: &str,
+        threshold: f64,
+    ) -> Option<&SourceIntensitySupport> {
+        self.recorded_source(id, position_stream_id)
+            .filter(|proof| proof.threshold == threshold)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatePolicy {
@@ -477,6 +717,66 @@ pub fn qualify_periodic_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_mask_windows_use_measured_finite_samples_and_strict_thresholds() {
+        let mut raw = vec![201.0; 1017];
+        raw[120..127].fill(200.0);
+        raw[530] = f32::NAN;
+        raw[999] = 190.0;
+        let support = SourceIntensitySupport::from_raw("1234-2", "1234-2", 200.0, &raw).unwrap();
+        assert_eq!(support.turn_count(), 1000);
+        assert_eq!(support.window_supported(0, 128), Some(false)); // 121/128
+        assert_eq!(support.window_supported(121, 128), Some(true)); // 122/128
+        assert_eq!(support.window_supported(403, 128), None); // one nonfinite turn
+        assert_eq!(support.window_supported(531, 128), Some(true));
+        assert_eq!(support.turn_supported(530), None);
+        assert_eq!(support.turn_supported(999), Some(false));
+        assert_eq!(support.turn_supported(1000), None);
+        assert_eq!(support.window_supported(873, 128), None);
+        assert_eq!(support.window_supported(0, 0), None);
+        assert_eq!(support.window_supported(usize::MAX, 2), None);
+
+        let encoded = serde_json::to_value(&support).unwrap();
+        let decoded = SourceIntensitySupport::from_archive(&encoded).unwrap();
+        assert!(
+            (0..=1000).all(|turn| decoded.turn_supported(turn) == support.turn_supported(turn))
+        );
+        let evidence =
+            EarlyIntensityEvidence::from_sources(BTreeMap::from([("HP101".into(), decoded)]))
+                .unwrap();
+        assert!(evidence.source("HP101", "1234-2", 200.0).is_some());
+        assert!(evidence.source("HP103", "1234-2", 200.0).is_none());
+        assert!(evidence.source("HP101", "1234-3", 200.0).is_none());
+        assert!(evidence.source("HP101", "1234-2", 201.0).is_none());
+        assert!(SourceIntensitySupport::from_raw("1234-2", "1234-3", 200.0, &raw).is_none());
+        assert!(SourceIntensitySupport::from_raw("broken", "broken", 200.0, &raw).is_none());
+        assert!(SourceIntensitySupport::from_raw("1234-2", "1234-2", f64::NAN, &raw).is_none());
+    }
+
+    #[test]
+    fn early_mask_encoding_preserves_short_waveforms_and_rejects_invalid_bits() {
+        let mut raw = [0.0; 9];
+        raw[0] = 10.0;
+        raw[7] = 10.0;
+        raw[8] = 10.0;
+        let support = SourceIntensitySupport::from_raw("1234-2", "1234-2", 1.0, &raw).unwrap();
+        let good = serde_json::to_value(&support).unwrap();
+        assert_eq!(good["above_threshold_hex"], "8101");
+        assert!(good.get("nonfinite_hex").is_none());
+        for (key, value) in [
+            ("above_threshold_hex", serde_json::json!("81")),
+            ("above_threshold_hex", serde_json::json!("8102")),
+            ("above_threshold_hex", serde_json::json!("8Z01")),
+            ("turn_count", serde_json::json!(1001)),
+            ("nonfinite_hex", serde_json::json!("8000")),
+            ("nonfinite_hex", serde_json::Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(SourceIntensitySupport::from_archive(&bad).is_err(), "{bad}");
+        }
+    }
 
     struct OwnedTrace {
         id: String,

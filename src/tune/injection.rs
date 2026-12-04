@@ -11,9 +11,12 @@ use rustfft::{Fft, FftPlanner, num_complex::Complex64};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::archived::{FIT_COUNT, PositionPlane};
 use super::redis_io::stream_id;
 use super::types::{InjectionModes, SpillInput, TraceInput};
-use crate::archive::gate::{BeamEvidence, qualify_periodic_history, qualify_state_history};
+use crate::archive::gate::{
+    BeamEvidence, EarlyIntensityEvidence, qualify_periodic_history, qualify_state_history,
+};
 use crate::archive::runtime::{ArchivePolicy, unknown_mode, waveform_mode_interval};
 
 pub const LEGACY_ALGORITHM: &str = "injection-tune-delta-v1";
@@ -37,6 +40,8 @@ const MIN_BEAM_FRACTION: f64 = 0.95;
 const MIN_LATTICE_OVERLAP: f64 = 0.60;
 const PLANES: [(&str, (f64, f64)); 2] = [("H", (0.60, 0.70)), ("V", (0.67, 0.75))];
 const ARCHIVE_COVERAGE_GAP: &str = "archive_beam_gate_does_not_cover_window";
+pub(super) const ARCHIVE_PAIRED_INTENSITY: &str = "archive_paired_intensity";
+pub(super) const EXTENDED_ARCHIVE_GATE: &str = "archive_gate_and_paired_intensity";
 
 // FunctionsAtBPMs_newOptics_BPH301.dat from the November 21 reference monitor,
 // SHA-256 of original below. The CSV retains only BPM names and their plane's
@@ -115,6 +120,11 @@ pub struct EarlyTunePoint {
     pub turn_start_1: usize,
     pub turn_stop_1: usize,
     pub q: Option<f64>,
+    /// Present on individually qualified windows added to a legacy gate trajectory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_channels: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
 }
@@ -155,13 +165,14 @@ impl InjectionWindow {
 #[derive(Clone, Copy)]
 enum Evidence<'a> {
     Live(Option<&'a InjectionModes>),
+    ArchivePaired(Option<&'a InjectionModes>, &'a EarlyIntensityEvidence),
     Archive(&'a BeamEvidence),
 }
 
 impl Evidence<'_> {
     fn covers(self, start: usize) -> bool {
         match self {
-            Self::Live(_) => true, // individual BPMs are checked against the same window
+            Self::Live(_) | Self::ArchivePaired(..) => true, // checked individually in each window
             Self::Archive(proof) => {
                 proof.passed
                     && proof.gate_version == "raw-intensity-fixed-pairs-v1"
@@ -197,6 +208,19 @@ pub fn measure_archive(input: &SpillInput, evidence: &BeamEvidence) -> Injection
     measure_with(input, Evidence::Archive(evidence), site_optics())
 }
 
+/// Original full-waveform mode histories have already been rechecked for this
+/// archive, under the recorded acquisition policy, before retaining a prefix.
+pub(super) fn measure_archive_paired(
+    input: &SpillInput,
+    pairs: &EarlyIntensityEvidence,
+) -> InjectionResult {
+    measure_with(
+        input,
+        Evidence::ArchivePaired(input.injection_modes.as_ref(), pairs),
+        site_optics(),
+    )
+}
+
 /// Sliding fits for the rolling display. The caller has checked the recorded
 /// mode evidence for this waveform against the active archive policy.
 pub fn early_trajectory_live(
@@ -212,6 +236,161 @@ pub fn early_trajectory_archive(
     evidence: &BeamEvidence,
 ) -> EarlyTuneTrajectory {
     early_trajectory_with(input, Evidence::Archive(evidence), site_optics())
+}
+
+/// Score the archived position windows after the caller verifies acquisition modes.
+/// Keep the original beam gate as separate coverage evidence for the same fits.
+pub(super) fn position_only_archive(
+    input: &SpillInput,
+    gate: &BeamEvidence,
+) -> anyhow::Result<[PositionPlane; 2]> {
+    let optics = site_optics().map_err(|reason| anyhow::anyhow!(reason))?;
+    Ok(position_only_with(input, gate, optics))
+}
+
+fn position_only_with(
+    input: &SpillInput,
+    gate: &BeamEvidence,
+    optics: &Optics,
+) -> [PositionPlane; 2] {
+    PLANES.map(|(plane, band)| {
+        let fit = window_fitter(
+            input,
+            Evidence::Archive(gate),
+            Ok(optics),
+            plane,
+            band,
+            true,
+        );
+        let mut q = Vec::with_capacity(FIT_COUNT);
+        let mut accepted_inside_gate = 0;
+        let mut quality_reasons = BTreeMap::new();
+        for window in (EARLY_START..=EARLY_TUNE_MAX_TURN - LENGTH)
+            .step_by(EARLY_TUNE_STEP_TURNS)
+            .map(fit)
+        {
+            let mut passed = window.numerical_passed;
+            for reason in window.reasons {
+                if reason != ARCHIVE_COVERAGE_GAP {
+                    passed = false;
+                    *quality_reasons.entry(reason).or_default() += 1;
+                }
+            }
+            accepted_inside_gate += usize::from(window.q.is_some());
+            q.push(window.candidate_q.filter(|_| passed));
+        }
+        PositionPlane {
+            accepted: q.iter().flatten().count(),
+            scheduled: q.len(),
+            accepted_inside_gate,
+            q,
+            quality_reasons,
+        }
+    })
+}
+
+pub(super) fn early_trajectory_archive_paired(
+    input: &SpillInput,
+    pairs: &EarlyIntensityEvidence,
+) -> EarlyTuneTrajectory {
+    early_trajectory_with(
+        input,
+        Evidence::ArchivePaired(input.injection_modes.as_ref(), pairs),
+        site_optics(),
+    )
+}
+
+/// A checksum-verified numeric archive prefix supplies the original exact-ID
+/// intensity samples and threshold, just as the raw live inputs do.
+pub(super) fn early_trajectory_archive_numeric(input: &SpillInput) -> EarlyTuneTrajectory {
+    early_trajectory_with(
+        input,
+        Evidence::Live(input.injection_modes.as_ref()),
+        site_optics(),
+    )
+}
+
+pub(super) fn has_refittable_numeric_prefix(input: &SpillInput) -> bool {
+    let Some(modes) = input
+        .injection_modes
+        .as_ref()
+        .filter(|mode| mode.global.qualified)
+    else {
+        return false;
+    };
+    PLANES.iter().any(|(plane, _)| {
+        let mut boards = BTreeSet::new();
+        let mut count = 0;
+        for trace in input.traces.iter().filter(|trace| {
+            trace.plane == *plane
+                && trace.samples.len() >= EARLY_START + LENGTH
+                && trace
+                    .intensity
+                    .as_ref()
+                    .is_some_and(|samples| samples.len() >= EARLY_START + LENGTH)
+                && trace.intensity_stream_id.as_deref() == Some(trace.source_stream_id.as_str())
+                && modes
+                    .digitizers
+                    .get(&trace.digitizer)
+                    .is_some_and(|mode| mode.qualified)
+        }) {
+            boards.insert(&trace.digitizer);
+            count += 1;
+        }
+        count >= MIN_CHANNELS && boards.len() >= MIN_DIGITIZERS
+    })
+}
+
+pub(super) fn check_archive_optics() -> Result<(), &'static str> {
+    site_optics().map(|_| ())
+}
+
+/// A partially recovered archive can extend one plane without changing any
+/// original in-gate fit. Insufficient recovered membership leaves the original
+/// coverage gap. Sufficient membership can also establish a fit-quality failure.
+pub(super) fn extend_archive_trajectory(
+    input: &SpillInput,
+    gate: &BeamEvidence,
+    pairs: &EarlyIntensityEvidence,
+) -> EarlyTuneTrajectory {
+    extended_trajectory_with(
+        input,
+        gate,
+        Evidence::ArchivePaired(input.injection_modes.as_ref(), pairs),
+        site_optics(),
+    )
+}
+
+fn extended_trajectory_with(
+    input: &SpillInput,
+    gate: &BeamEvidence,
+    pairs: Evidence<'_>,
+    optics: Result<&Optics, &str>,
+) -> EarlyTuneTrajectory {
+    let mut trajectory = early_trajectory_with(input, Evidence::Archive(gate), optics);
+    for (plane, band) in PLANES {
+        let fit = window_fitter(input, pairs, optics, plane, band, false);
+        for point in trajectory
+            .get_mut(plane)
+            .expect("both fit planes are present")
+        {
+            if !point
+                .reasons
+                .iter()
+                .any(|reason| reason == ARCHIVE_COVERAGE_GAP)
+            {
+                continue;
+            }
+            let measured = fit(point.turn_start_1 - 1);
+            if measured.n_channels >= MIN_CHANNELS && measured.n_digitizers >= MIN_DIGITIZERS {
+                point.q = measured.q;
+                point.reasons = measured.reasons;
+                point.beam_evidence = Some(ARCHIVE_PAIRED_INTENSITY.into());
+                point.n_channels = Some(measured.n_channels);
+            }
+        }
+    }
+    trajectory
 }
 
 /// Preserve acquisition or transport failures even if some samples were present.
@@ -266,10 +445,12 @@ fn measure_with(
     let mode_evidence = match evidence {
         Evidence::Live(Some(modes)) => Some(checked_modes(input, modes, &ArchivePolicy::default())),
         Evidence::Live(None) => None,
+        Evidence::ArchivePaired(modes, _) => modes.cloned(),
         Evidence::Archive(_) => input.injection_modes.clone(),
     };
     let fit_evidence = match evidence {
         Evidence::Live(_) => Evidence::Live(mode_evidence.as_ref()),
+        Evidence::ArchivePaired(_, pairs) => Evidence::ArchivePaired(mode_evidence.as_ref(), pairs),
         Evidence::Archive(_) => evidence,
     };
     let mut planes = BTreeMap::new();
@@ -313,6 +494,7 @@ fn measure_with(
         source_time_ms: input.source_time_ms,
         beam_evidence: match evidence {
             Evidence::Live(_) => "paired_live_intensity",
+            Evidence::ArchivePaired(..) => ARCHIVE_PAIRED_INTENSITY,
             Evidence::Archive(_) => "archive_gate",
         }
         .into(),
@@ -338,6 +520,8 @@ fn early_trajectory_with(
                     turn_start_1: window.turn_start_1,
                     turn_stop_1: window.turn_stop_1,
                     q: window.q,
+                    beam_evidence: None,
+                    n_channels: None,
                     reasons: window.reasons,
                 })
                 .collect();
@@ -362,7 +546,7 @@ fn window_fitter<'a>(
         .filter(|trace| trace.plane == plane)
         .filter(|trace| {
             let eligible = match evidence {
-                Evidence::Live(modes) => {
+                Evidence::Live(modes) | Evidence::ArchivePaired(modes, _) => {
                     !input.synthetic
                         && modes.is_some_and(|m| {
                             m.global.qualified
@@ -399,7 +583,7 @@ fn window_fitter<'a>(
             }
         };
         window.n_unqualified_mode = excluded;
-        if let Evidence::Live(modes) = evidence {
+        if let Evidence::Live(modes) | Evidence::ArchivePaired(modes, _) = evidence {
             match modes {
                 None => window.reasons.push("missing_mode_evidence".into()),
                 Some(modes) if !modes.global.qualified => {
@@ -567,8 +751,27 @@ fn evaluate(
             continue;
         }
         w.n_usable_positions += 1;
-        if matches!(evidence, Evidence::Live(_)) && !paired_beam(trace, start, &mut w) {
-            continue;
+        match evidence {
+            Evidence::Live(_) if !paired_beam(trace, start, &mut w) => continue,
+            Evidence::ArchivePaired(_, pairs) => {
+                let source = pairs.source(&trace.id, &trace.source_stream_id, trace.beam_threshold);
+                match source.and_then(|s| s.window_supported(start, LENGTH)) {
+                    Some(true) => {}
+                    Some(false) => {
+                        w.n_weak_beam += 1;
+                        continue;
+                    }
+                    None => {
+                        if source.is_some_and(|s| start + LENGTH <= s.turn_count()) {
+                            w.n_invalid_intensity += 1;
+                        } else {
+                            w.n_missing_intensity += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {}
         }
         members.push(Member {
             trace,
@@ -586,7 +789,17 @@ fn evaluate(
             digitizer: m.trace.digitizer.clone(),
             source_key: m.trace.source_key.clone(),
             source_stream_id: m.trace.source_stream_id.clone(),
-            intensity_stream_id: m.trace.intensity_stream_id.clone(),
+            intensity_stream_id: match evidence {
+                Evidence::ArchivePaired(_, pairs) => pairs
+                    .source(
+                        &m.trace.id,
+                        &m.trace.source_stream_id,
+                        m.trace.beam_threshold,
+                    )
+                    .map(|s| s.intensity_stream_id().to_owned()),
+                Evidence::Archive(_) => None,
+                Evidence::Live(_) => m.trace.intensity_stream_id.clone(),
+            },
         })
         .collect();
     w.n_channels = members.len();

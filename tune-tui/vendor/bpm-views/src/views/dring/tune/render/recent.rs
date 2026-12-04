@@ -1,7 +1,7 @@
 //! Read-only recent injection plots. Both terminal graphics tiers share the
 //! same named ring slots, turn coordinates, missing values and held axes.
 use super::super::recent::{
-    Control, FitSummary, Plane, Recent, Shot, Snapshot, TuneFlag, TurnRange, View, FIT_STEP,
+    Control, Edit, FitSummary, Plane, Recent, Shot, Snapshot, TuneFlag, TurnRange, View, FIT_STEP,
     FIT_TURNS, FULL_TUNE_FIT_COUNT,
 };
 use super::{button, line, plane_color, value, Planes, Tone, TuneAction, TuneState, Ui};
@@ -20,6 +20,8 @@ use bpm_registry::dring::injection::{
 use bpm_registry::dring::orbit_order;
 use ratatui::{layout::Rect, style::Color, Frame};
 
+mod archived;
+
 #[derive(Default)]
 pub(in crate::views::dring::tune) struct RecentPlots {
     horizontal: PlanePlots,
@@ -31,6 +33,7 @@ struct PlanePlots {
     delta: DensePlotState,
     trajectory: DensePlotState,
     early_trajectory: DensePlotState,
+    archived_trajectory: DensePlotState,
     orbit: DensePlotState,
 }
 
@@ -42,6 +45,7 @@ impl Default for PlanePlots {
             delta: plot(),
             trajectory: plot(),
             early_trajectory: plot(),
+            archived_trajectory: plot(),
             orbit: plot(),
         }
     }
@@ -204,6 +208,11 @@ fn toolbar(
             control(Control::EditVerticalMinimum),
         ),
     ]);
+    let archives = (r.show_tune_flags() && !r.local_replay).then_some((
+        "Archived fits (a)",
+        Tone::Plain,
+        control(Control::ArchivedFits),
+    ));
     toolbar_row(
         ui,
         frame,
@@ -212,7 +221,8 @@ fn toolbar(
         ranges
             .into_iter()
             .chain(toggle)
-            .chain(flags.into_iter().flatten()),
+            .chain(flags.into_iter().flatten())
+            .chain(archives),
     )
 }
 
@@ -408,11 +418,7 @@ fn trailing_cause(fit: &FitSummary) -> Option<String> {
     let Some((reason, n)) = &fit.trailing_reason else {
         return Some(format!("reason unrecorded ({0}/{0})", fit.trailing_windows));
     };
-    let reason = match reason.as_str() {
-        "archive_beam_gate_does_not_cover_window" => "outside archive beam gate".into(),
-        "low_bpm_support" => "low BPM support".into(),
-        raw => raw.replace('_', " "),
-    };
+    let reason = reason_label(reason);
     let mut label = format!("{reason} ({n}/{})", fit.trailing_windows);
     if fit.tied_reasons {
         label.push_str(" · tied");
@@ -421,6 +427,14 @@ fn trailing_cause(fit: &FitSummary) -> Option<String> {
         label.push_str(&format!(" · {} unrecorded", fit.trailing_unknown));
     }
     Some(label)
+}
+
+fn reason_label(reason: &str) -> String {
+    match reason {
+        "archive_beam_gate_does_not_cover_window" => "outside archive beam gate".into(),
+        "low_bpm_support" => "low BPM support".into(),
+        raw => raw.replace('_', " "),
+    }
 }
 
 fn fit_lines(keys: &[&str], fits: &[FitSummary], first: f64, width: u16) -> Vec<String> {
@@ -577,6 +591,29 @@ fn status_header(
     lead
 }
 
+fn render_edit(frame: &mut Frame, area: Rect, top: u16, edit: &Edit) {
+    line(
+        frame,
+        area,
+        top,
+        &format!(
+            "{} > {}  ·  {}",
+            edit.label(),
+            edit.text,
+            if edit.invalid {
+                "Check range or value"
+            } else {
+                "Enter apply  Esc cancel"
+            }
+        ),
+        if edit.invalid {
+            theme::WARN
+        } else {
+            theme::ACCENT
+        },
+    );
+}
+
 pub(in crate::views::dring::tune) fn render(
     t: &mut TuneState,
     ui: &mut Ui,
@@ -585,6 +622,10 @@ pub(in crate::views::dring::tune) fn render(
     now: f64,
 ) {
     let r = &t.recent;
+    if r.archived.is_some() {
+        archived::render(t, ui, frame, area);
+        return;
+    }
     let tune_flags: Vec<_> = r
         .visible()
         .filter(|_| r.show_tune_flags())
@@ -644,26 +685,7 @@ pub(in crate::views::dring::tune) fn render(
     );
     top += 1;
     if let Some(edit) = &r.edit {
-        line(
-            frame,
-            area,
-            top,
-            &format!(
-                "{} > {}  ·  {}",
-                edit.label(),
-                edit.text,
-                if edit.invalid {
-                    "Check range or value"
-                } else {
-                    "Enter apply  Esc cancel"
-                }
-            ),
-            if edit.invalid {
-                theme::WARN
-            } else {
-                theme::ACCENT
-            },
-        );
+        render_edit(frame, area, top, edit);
         top += 1;
     }
     if let Some(message) = &r.message {
@@ -760,6 +782,19 @@ impl Curve {
             trace = trace.quiet();
         }
         trace
+    }
+}
+
+fn early_curve(plane: &Plane, range: TurnRange, color: Color) -> Curve {
+    let (xs, ys) = range
+        .fits()
+        .map(|window| (window.center(), plane.fitted_q(window).unwrap_or(f64::NAN)))
+        .unzip();
+    Curve {
+        label: "",
+        color,
+        xs,
+        ys,
     }
 }
 
@@ -877,17 +912,7 @@ fn overlay_curves(
                 });
             }
         } else if !p.early_trajectory.is_empty() {
-            let (xs, ys) = recent
-                .range
-                .fits()
-                .map(|window| (window.center(), p.fitted_q(window).unwrap_or(f64::NAN)))
-                .unzip();
-            curves.push(Curve {
-                label: "",
-                color,
-                xs,
-                ys,
-            });
+            curves.push(early_curve(p, recent.range, color));
         }
     }
     curves

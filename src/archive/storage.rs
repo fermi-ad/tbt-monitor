@@ -16,10 +16,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::SOURCE_COUNT;
+use super::gate::{
+    EARLY_INTENSITY_TURNS, EARLY_INTENSITY_VERSION, EarlyIntensityEvidence, GATE_VERSION,
+    ModeEvidence, SourceIntensitySupport, qualify_periodic_history, qualify_state_history,
+};
+use super::runtime::{ArchivePolicy, MODE_HISTORY_LIMIT, MODE_KEY, waveform_mode_interval};
+
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = MAX_DECODED_BYTES + 2 * 1024 * 1024;
 const MAX_RAW_BYTES: u64 = 512 * 1024 * 1024;
+const POSITION_PAYLOAD_DIR: &str = "payloads";
+pub(super) const INTENSITY_PREFIX_DIR: &str = "intensity_prefixes";
 const MAX_JOURNAL_ROWS: usize = 128;
 const DECISION_LIMIT: i64 = 10_000;
 const DECISION_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -101,7 +110,13 @@ struct Journal {
     cursors: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+struct ExpectedIntensityPrefix {
+    source_sha256: String,
+    support: SourceIntensitySupport,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct ExpectedPayload {
     bytes: u64,
     samples: u64,
@@ -109,15 +124,17 @@ struct ExpectedPayload {
     fnv1a64: Option<String>,
     source: (String, String),
     stream_id: String,
+    intensity: Option<ExpectedIntensityPrefix>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct ManifestInfo {
     target_ms: u64,
     capture_status: String,
     inventory: BTreeSet<(String, String)>,
     payloads: BTreeMap<String, ExpectedPayload>,
     raw_bytes: u64,
+    captured_streams: usize,
 }
 
 pub struct Catalog {
@@ -509,6 +526,36 @@ impl Catalog {
             .optional()?)
     }
 
+    /// Page by offload time so a late receipt is discoverable regardless of the shot time.
+    pub(crate) fn verified_transfers(
+        &self,
+        from_ms: u64,
+        after: Option<(u64, u64)>,
+        limit: usize,
+    ) -> Result<Vec<(u64, ArchiveRecord)>> {
+        ensure!(
+            (1..=50).contains(&limit),
+            "invalid verified transfer page size"
+        );
+        let (after_transfer, after_target) = after.unwrap_or((0, 0));
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {SELECT_RECORD},transferred_at_ms FROM archives
+             WHERE transfer_state='verified' AND receipt_json IS NOT NULL AND remote_path IS NOT NULL
+               AND transferred_at_ms >= ?1 AND (transferred_at_ms,target_ms) > (?2,?3)
+             ORDER BY transferred_at_ms,target_ms LIMIT ?4"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                sql_ms(from_ms)?,
+                sql_ms(after_transfer)?,
+                sql_ms(after_target)?,
+                limit
+            ],
+            |row| Ok((row.get(8)?, read_record(row)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn record_at(&self, target_ms: u64) -> Result<Option<ArchiveRecord>> {
         Ok(self
             .connection
@@ -782,17 +829,20 @@ fn checked_relative(value: &str) -> Result<&Path> {
     Ok(path)
 }
 
-fn payload_path(value: &str) -> Result<&Path> {
-    let path = checked_relative(value)?;
+fn payload_path(value: &str, directory: &str) -> Result<()> {
+    checked_relative(value)?;
     ensure!(
         value.len() < 100,
         "payload path exceeds portable tar name limit"
     );
     ensure!(
-        value.starts_with("payloads/") && value.ends_with(".bin"),
-        "payload must be a payloads/*.bin path"
+        value
+            .split_once('/')
+            .is_some_and(|(parent, _)| parent == directory)
+            && value.ends_with(".bin"),
+        "payload must be a {directory}/*.bin path"
     );
-    Ok(path)
+    Ok(())
 }
 
 fn ensure_directories(root: &Path, relative: &Path) -> Result<PathBuf> {
@@ -855,7 +905,7 @@ fn publish_no_replace(staging: &Path, final_path: &Path) -> Result<()> {
     )
 }
 
-fn archive_relative_path(target_ms: u64) -> Result<String> {
+pub(crate) fn archive_relative_path(target_ms: u64) -> Result<String> {
     let date = time::OffsetDateTime::from_unix_timestamp(sql_ms(target_ms / 1000)?)?;
     Ok(format!(
         "{:04}/{:02}/{:02}/spill_{target_ms}.tar.zst",
@@ -1070,6 +1120,440 @@ fn validate_beam_evidence(manifest: &Value, streams: &[Value]) -> Result<()> {
     Ok(())
 }
 
+fn rows_by_source_id<'a>(manifest: &'a Value, name: &str) -> Result<BTreeMap<&'a str, &'a Value>> {
+    let rows = manifest[name]
+        .as_array()
+        .with_context(|| format!("missing {name}"))?;
+    ensure!(
+        (1..=SOURCE_COUNT).contains(&rows.len()),
+        "invalid {name} length"
+    );
+    let mut by_id = BTreeMap::new();
+    for row in rows {
+        let id = row["source_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .with_context(|| format!("invalid {name} source ID"))?;
+        ensure!(
+            by_id.insert(id, row).is_none(),
+            "duplicate {name} source ID"
+        );
+    }
+    Ok(by_id)
+}
+
+fn recorded_mode(value: &Value) -> Result<ModeEvidence> {
+    ensure!(
+        value["qualified"] == true
+            && value["samples"]
+                .as_array()
+                .is_some_and(|s| (1..=MODE_HISTORY_LIMIT + 1).contains(&s.len())),
+        "missing or oversized zero-mode history"
+    );
+    Ok(ModeEvidence::deserialize(value)?)
+}
+
+/// Check the policy used at acquisition, including the entire waveform even
+/// when only a thousand threshold decisions will be used for replay.
+fn validate_early_modes(manifest: &Value, streams: &[Value]) -> Result<()> {
+    let mode = &manifest["mode_evidence"];
+    ensure!(
+        mode["qualified"] == true
+            && mode["digitizer_stream_key"] == MODE_KEY
+            && mode["global_source"]["stream_key"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && mode["global_source"]["endpoint"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("redis://") && s.len() > 8),
+        "early intensity evidence lacks acquisition mode sources"
+    );
+    let policy = ArchivePolicy {
+        mode_guard_ms: mode["mode_guard_ms"]
+            .as_u64()
+            .context("missing mode guard")?,
+        mode_max_gap_ms: mode["mode_max_gap_ms"]
+            .as_u64()
+            .context("missing mode poll limit")?,
+        turn_period_us: mode["turn_period_us"]
+            .as_f64()
+            .context("missing mode turn period")?,
+        ..ArchivePolicy::default()
+    };
+    policy.validate()?;
+    let start = mode["interval_start_ms"]
+        .as_u64()
+        .context("missing mode start")?;
+    let end = mode["interval_end_ms"]
+        .as_u64()
+        .context("missing mode end")?;
+    let target = manifest["target_ms"]
+        .as_u64()
+        .context("missing archive target")?;
+    let tolerance = manifest
+        .get("same_spill_tolerance_ms")
+        .map(|v| v.as_u64().context("invalid event tolerance"))
+        .transpose()?
+        .unwrap_or(25);
+    ensure!(tolerance <= 25, "invalid event tolerance");
+    let (mut earliest, mut latest, mut longest) = (u64::MAX, 0, 0);
+    let mut digitizers = BTreeSet::new();
+    for row in streams {
+        let (ms, _) = stream_id(
+            row["stream_id"]
+                .as_str()
+                .context("missing position stream ID")?,
+        )?;
+        ensure!(
+            ms.abs_diff(target) <= tolerance,
+            "early intensity source outside event"
+        );
+        let samples = row["sample_count"]
+            .as_u64()
+            .context("missing position sample count")?;
+        ensure!(
+            (512..=250_000).contains(&samples),
+            "invalid early intensity sample count"
+        );
+        earliest = earliest.min(ms);
+        latest = latest.max(ms);
+        longest = longest.max(samples as usize);
+        digitizers.insert(row["digitizer"].as_str().context("missing digitizer")?);
+    }
+    let required = waveform_mode_interval(earliest, latest, longest, &policy);
+    ensure!(
+        start <= required.0 && end >= required.1,
+        "mode interval omits acquisition data"
+    );
+    let global = recorded_mode(&mode["global"])?;
+    ensure!(
+        qualify_state_history(&global.samples, start, end).qualified,
+        "early intensity evidence lacks zero global mode"
+    );
+    let boards = mode["digitizers"]
+        .as_object()
+        .context("missing board mode histories")?;
+    ensure!(boards.len() <= 30, "too many board mode histories");
+    for board in digitizers {
+        let history = recorded_mode(boards.get(board).context("missing board mode")?)?;
+        ensure!(
+            qualify_periodic_history(&history.samples, start, end, policy.mode_max_gap_ms)
+                .qualified,
+            "early intensity evidence lacks zero acquisition mode on {board}"
+        );
+    }
+    Ok(())
+}
+
+/// Check the mask against both sides of the original acquisition. The raw
+/// intensity digest is attested by the verified manifest and can also be
+/// checked against retained Redis data when that data still exists.
+fn validate_early_source(
+    id: &str,
+    support: &SourceIntensitySupport,
+    position: &Value,
+    inventory: &Value,
+    partner: &Value,
+) -> Result<()> {
+    let endpoint = position["source_endpoint"]
+        .as_str()
+        .context("missing position endpoint")?;
+    let plane = match id.get(..2) {
+        Some("HP") => "H",
+        Some("VP") => "V",
+        _ => bail!("invalid native BPM ID for early intensity evidence"),
+    };
+    ensure!(
+        id.len() == 5
+            && id.as_bytes()[2..].iter().all(u8::is_ascii_digit)
+            && position["plane"] == plane
+            && endpoint.starts_with("redis://")
+            && endpoint.len() > 8
+            && [
+                "stream_key",
+                "digitizer",
+                "bpm_ip",
+                "house",
+                "plane",
+                "source_endpoint"
+            ]
+            .iter()
+            .all(|field| inventory[*field] == position[*field])
+            && position["stream_key"] == format!("{{BPM}}:{id}:POSITION_RAW_R")
+            && partner["stream_key"] == format!("{{BPM}}:{id}:INTENSITY_RAW_R")
+            && partner["source_endpoint"] == endpoint
+            && partner["digitizer"] == position["digitizer"],
+        "early intensity source, key or endpoint mismatch for {id}"
+    );
+    let stream_id = support.intensity_stream_id();
+    let samples = position["sample_count"]
+        .as_u64()
+        .context("missing position sample count")?;
+    let prefix = partner["qualified_prefix_samples"]
+        .as_u64()
+        .context("missing gate prefix length")?;
+    ensure!(
+        support.turn_count() as u64 == samples.min(EARLY_INTENSITY_TURNS as u64)
+            && support.threshold()
+                == partner["beam_threshold"]
+                    .as_f64()
+                    .context("missing raw intensity threshold")?
+            && partner["paired_by_exact_id"] == true
+            && partner["qualified_for_gate"] == true
+            && position["stream_id"] == stream_id
+            && partner["position_stream_id"] == stream_id
+            && partner["stream_id"] == stream_id
+            && partner["sample_count"] == samples
+            && partner["payload_bytes"].as_u64() == samples.checked_mul(4)
+            && partner["payload_bytes"] == position["payload_bytes"]
+            && (512..=samples.min(50_000)).contains(&prefix),
+        "early intensity identity, threshold or length disagrees with raw partner for {id}"
+    );
+    checksum_text(partner, "checksum_sha256")?;
+    ensure!(
+        (0..support.turn_count().min(prefix as usize))
+            .all(|turn| support.turn_supported(turn).is_some()),
+        "nonfinite intensity inside qualified gate prefix for {id}"
+    );
+    Ok(())
+}
+
+fn validate_early_witnesses(
+    gate: &Value,
+    sources: &BTreeMap<String, SourceIntensitySupport>,
+    partners: &BTreeMap<&str, &Value>,
+) -> Result<()> {
+    // The fixed admission gate may extend past turn 1000. Only the measured
+    // intersection constrains its count; it supplies no bits outside the masks.
+    let start = gate["window_start"]
+        .as_u64()
+        .context("missing gate start")? as usize;
+    let end = start + 512; // validate_beam_evidence bounded this interval to 50000.
+    let mut witnesses = Vec::new();
+    for id in gate["channels"]
+        .as_array()
+        .context("missing beam witnesses")?
+    {
+        let id = id.as_str().context("invalid beam witness")?;
+        let proof = sources.get(id).context("missing beam witness mask")?;
+        ensure!(
+            Some(proof.threshold()) == gate["thresholds"][id].as_f64()
+                && partners[id]["qualified_prefix_samples"]
+                    .as_u64()
+                    .is_some_and(|n| n >= end as u64),
+            "beam witness threshold or measured prefix mismatch"
+        );
+        witnesses.push(proof);
+    }
+    let (mut lower, mut upper) = (0, 512);
+    for turn in start..end.min(EARLY_INTENSITY_TURNS) {
+        if witnesses
+            .iter()
+            .any(|s| s.turn_supported(turn) == Some(false))
+        {
+            upper -= 1;
+        } else if witnesses
+            .iter()
+            .all(|s| s.turn_supported(turn) == Some(true))
+        {
+            lower += 1;
+        }
+    }
+    let joint = gate["joint_supported_turns"]
+        .as_u64()
+        .context("missing joint support")?;
+    ensure!(
+        (lower..=upper).contains(&joint),
+        "early intensity masks contradict fixed beam gate"
+    );
+    Ok(())
+}
+
+/// Read the optional evidence from a checksum-verified position manifest.
+/// Historical archives have no field and yield None. A present extension
+/// must be complete and agree with the acquisition records before use.
+pub fn early_intensity_evidence(manifest: &Value) -> Result<Option<EarlyIntensityEvidence>> {
+    let Some(extension) = manifest.get("early_intensity_evidence") else {
+        return Ok(None);
+    };
+    ensure!(
+        manifest["artifact_type"] == "tbt-monitor.captured-spill"
+            && matches!(manifest["schema_version"].as_u64(), Some(1 | 2))
+            && manifest["synthetic"] == false
+            && manifest["beam_evidence"]["passed"] == true
+            && manifest["beam_evidence"]["gate_version"] == GATE_VERSION,
+        "unqualified early intensity archive"
+    );
+    ensure!(
+        extension["version"] == EARLY_INTENSITY_VERSION
+            && extension.as_object().is_some_and(|v| v.len() == 2),
+        "unsupported early intensity evidence"
+    );
+    let rows = extension["sources"]
+        .as_object()
+        .context("missing early intensity sources")?;
+    let captured = rows_by_source_id(manifest, "streams")?;
+    let inventory = rows_by_source_id(manifest, "stream_inventory")?;
+    let partners = rows_by_source_id(manifest, "source_provenance")?;
+    ensure!(
+        rows.len() == captured.len() && inventory.len() == SOURCE_COUNT,
+        "incomplete early intensity source inventory"
+    );
+    let streams = manifest["streams"]
+        .as_array()
+        .context("missing captured streams")?;
+    validate_beam_evidence(manifest, streams)?;
+    validate_early_modes(manifest, streams)?;
+    let mut supports = BTreeMap::new();
+    for (id, row) in rows {
+        let proof = SourceIntensitySupport::from_archive(row)?;
+        validate_early_source(
+            id,
+            &proof,
+            captured
+                .get(id.as_str())
+                .context("unknown early intensity source")?,
+            inventory
+                .get(id.as_str())
+                .context("unknown early intensity inventory source")?,
+            partners
+                .get(id.as_str())
+                .context("missing raw intensity partner")?,
+        )?;
+        supports.insert(id.clone(), proof);
+    }
+    validate_early_witnesses(&manifest["beam_evidence"], &supports, &partners)?;
+    Ok(Some(
+        EarlyIntensityEvidence::from_sources(supports)
+            .context("invalid early intensity source set")?,
+    ))
+}
+
+fn validate_intensity_prefixes(
+    manifest: &Value,
+    early: &EarlyIntensityEvidence,
+) -> Result<BTreeMap<String, ExpectedPayload>> {
+    ensure!(
+        manifest["intensity_prefix_turns"] == EARLY_INTENSITY_TURNS,
+        "invalid archived intensity prefix size"
+    );
+    let inventory = rows_by_source_id(manifest, "stream_inventory")?;
+    let captured = rows_by_source_id(manifest, "streams")?;
+    let partners = rows_by_source_id(manifest, "source_provenance")?;
+    let prefixes = rows_by_source_id(manifest, "intensity_prefixes")?;
+    ensure!(
+        prefixes.keys().eq(inventory.keys()),
+        "intensity prefixes must describe all configured sources"
+    );
+    let mut payloads = BTreeMap::new();
+    for (id, row) in prefixes {
+        let position = captured.get(id).copied();
+        let status = row["status"]
+            .as_str()
+            .context("missing intensity prefix status")?;
+        if matches!(status, "missing" | "invalid") {
+            ensure!(
+                row.as_object().is_some_and(|record| record.len() == 3)
+                    && row["reason"]
+                        .as_str()
+                        .is_some_and(|reason| !reason.is_empty() && reason.len() <= 160),
+                "invalid unavailable intensity prefix row for {id}"
+            );
+            if let Some(position) = position {
+                let stream_id = position["stream_id"]
+                    .as_str()
+                    .context("missing position ID")?;
+                let support = early
+                    .recorded_source(id, stream_id)
+                    .context("missing early intensity mask")?;
+                ensure!(
+                    status == "invalid"
+                        && row["reason"] == "nonfinite_intensity_in_archive_prefix"
+                        && (0..support.turn_count())
+                            .any(|turn| support.turn_supported(turn).is_none()),
+                    "unavailable prefix conflicts with captured intensity evidence for {id}"
+                );
+            }
+            continue;
+        }
+        let position = position.context("intensity prefix has no captured position")?;
+        let partner = partners
+            .get(id)
+            .context("intensity prefix has no raw partner")?;
+        let stream_id = position["stream_id"]
+            .as_str()
+            .context("missing position ID")?;
+        let support = early
+            .recorded_source(id, stream_id)
+            .context("missing early intensity mask")?;
+        ensure!(
+            row["position_stream_id"] == stream_id
+                && row["intensity_stream_id"] == stream_id
+                && row["stream_key"] == partner["stream_key"]
+                && row["beam_threshold"].as_f64() == Some(support.threshold()),
+            "intensity prefix source, Redis ID or threshold conflicts with its raw partner for {id}"
+        );
+        let samples = support.turn_count() as u64;
+        let bytes = samples * 4;
+        let short = support.turn_count() < EARLY_INTENSITY_TURNS;
+        ensure!(
+            row["sample_start"].as_u64() == Some(0)
+                && row["sample_end_exclusive"].as_u64() == Some(samples)
+                && row["sample_count"].as_u64() == Some(samples)
+                && row["payload_bytes"].as_u64() == Some(bytes)
+                && if short {
+                    status == "short" && row["reason"] == "fewer_than_requested_samples"
+                } else {
+                    status == "retained" && row.get("reason").is_none()
+                },
+            "invalid intensity prefix bounds or status for {id}"
+        );
+        let path = row["payload_file"]
+            .as_str()
+            .context("missing intensity payload_file")?;
+        payload_path(path, INTENSITY_PREFIX_DIR)?;
+        let sha256 = checksum_text(row, "checksum_sha256")?;
+        let source_sha256 = checksum_text(row, "source_checksum_sha256")?;
+        ensure!(
+            source_sha256 == checksum_text(partner, "checksum_sha256")?
+                && (position["sample_count"].as_u64() != Some(samples) || sha256 == source_sha256),
+            "intensity prefix checksum conflicts with its raw partner for {id}"
+        );
+        let expected = ExpectedPayload {
+            bytes,
+            samples,
+            sha256,
+            fnv1a64: None,
+            source: source_identity(position)?,
+            stream_id: stream_id.to_owned(),
+            intensity: Some(ExpectedIntensityPrefix {
+                source_sha256,
+                support: support.clone(),
+            }),
+        };
+        ensure!(
+            payloads.insert(path.to_owned(), expected).is_none(),
+            "duplicate intensity payload"
+        );
+    }
+    Ok(payloads)
+}
+
+fn validate_intensity_values(expected: &ExpectedPayload, bytes: &[u8]) -> Result<()> {
+    if let Some(intensity) = &expected.intensity {
+        ensure!(
+            bytes.chunks_exact(4).enumerate().all(|(turn, sample)| {
+                let value = f32::from_le_bytes(sample.try_into().expect("four-byte chunk"));
+                value.is_finite()
+                    && intensity.support.turn_supported(turn)
+                        == Some(f64::from(value) > intensity.support.threshold())
+            }),
+            "intensity prefix values conflict with threshold mask"
+        );
+    }
+    Ok(())
+}
+
 fn manifest_info(manifest: &Value) -> Result<ManifestInfo> {
     ensure!(
         manifest.get("artifact_type").and_then(Value::as_str) == Some("tbt-monitor.captured-spill"),
@@ -1155,7 +1639,10 @@ fn manifest_info(manifest: &Value) -> Result<ManifestInfo> {
         tolerance <= 25,
         "same-spill tolerance exceeds qualified limit"
     );
-    validate_beam_evidence(manifest, streams)?;
+    let early = early_intensity_evidence(manifest)?;
+    if early.is_none() {
+        validate_beam_evidence(manifest, streams)?;
+    }
     let mut payloads = BTreeMap::new();
     let mut seen_sources = BTreeSet::new();
     let mut raw_bytes: u64 = 0;
@@ -1169,7 +1656,7 @@ fn manifest_info(manifest: &Value) -> Result<ManifestInfo> {
             .get("payload_file")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("captured source has no payload_file"))?;
-        payload_path(path)?;
+        payload_path(path, POSITION_PAYLOAD_DIR)?;
         let bytes = row
             .get("payload_bytes")
             .and_then(Value::as_u64)
@@ -1224,11 +1711,34 @@ fn manifest_info(manifest: &Value) -> Result<ManifestInfo> {
             fnv1a64,
             source,
             stream_id: id.to_owned(),
+            intensity: None,
         };
         ensure!(
             payloads.insert(path.to_owned(), expected).is_none(),
             "payload file is referenced more than once"
         );
+    }
+    match manifest.get("schema_version").map(Value::as_u64) {
+        None | Some(Some(1)) => ensure!(
+            manifest.get("intensity_prefixes").is_none()
+                && manifest.get("intensity_prefix_turns").is_none(),
+            "legacy archive declares intensity prefix data"
+        ),
+        Some(Some(2)) => {
+            let intensity = validate_intensity_prefixes(
+                manifest,
+                early
+                    .as_ref()
+                    .context("numeric intensity archive requires paired masks")?,
+            )?;
+            raw_bytes += intensity.values().map(|payload| payload.bytes).sum::<u64>();
+            ensure!(
+                raw_bytes <= MAX_RAW_BYTES,
+                "archive raw payload budget exceeded"
+            );
+            payloads.extend(intensity);
+        }
+        _ => bail!("unsupported archive schema version"),
     }
     let manifest_size = serde_json::to_vec(manifest)?.len() as u64;
     ensure!(
@@ -1253,6 +1763,7 @@ fn manifest_info(manifest: &Value) -> Result<ManifestInfo> {
         inventory,
         payloads,
         raw_bytes,
+        captured_streams: streams.len(),
     })
 }
 
@@ -1263,7 +1774,6 @@ fn validate_payloads(info: &ManifestInfo, payloads: &[Payload]) -> Result<()> {
     );
     let mut seen = BTreeSet::new();
     for payload in payloads {
-        payload_path(&payload.path)?;
         ensure!(seen.insert(&payload.path), "duplicate payload path");
         let expected = info
             .payloads
@@ -1280,6 +1790,7 @@ fn validate_payloads(info: &ManifestInfo, payloads: &[Payload]) -> Result<()> {
                 "payload FNV1a64 checksum mismatch"
             );
         }
+        validate_intensity_values(expected, &payload.bytes)?;
     }
     Ok(())
 }
@@ -1360,13 +1871,13 @@ pub fn verify_archive(path: &Path) -> Result<Value> {
 }
 
 /// Verify the whole archive with the same checks as the offloader, optionally
-/// retaining a short byte prefix from each verified position payload in memory.
+/// retaining a short byte prefix from each verified payload in memory.
 pub(crate) fn verify_archive_prefixes(
     path: &Path,
     prefix_samples: usize,
 ) -> Result<(Value, BTreeMap<String, Vec<u8>>)> {
     ensure!(
-        prefix_samples <= 1000,
+        prefix_samples <= EARLY_INTENSITY_TURNS,
         "archive position prefix exceeds 1000 turns"
     );
     let prefix_bytes = 4 * prefix_samples;
@@ -1408,7 +1919,6 @@ pub(crate) fn verify_archive_prefixes(
             let info = manifest_info(&manifest)?;
             parsed = Some((manifest, info));
         } else {
-            payload_path(&name)?;
             let info = &parsed
                 .as_ref()
                 .ok_or_else(|| anyhow!("archive has no manifest"))?
@@ -1424,7 +1934,12 @@ pub(crate) fn verify_archive_prefixes(
             let mut sha = Sha256::new();
             let mut fnv = 0xcbf29ce484222325u64;
             let mut count = 0u64;
-            let mut prefix = Vec::with_capacity(prefix_bytes);
+            let inspect_bytes = if expected.intensity.is_some() {
+                expected.bytes as usize
+            } else {
+                prefix_bytes.min(expected.bytes as usize)
+            };
+            let mut prefix = Vec::with_capacity(inspect_bytes);
             let mut buffer = [0u8; 64 * 1024];
             loop {
                 let size = entry.read(&mut buffer)?;
@@ -1432,8 +1947,8 @@ pub(crate) fn verify_archive_prefixes(
                     break;
                 }
                 sha.update(&buffer[..size]);
-                if prefix.len() < prefix_bytes {
-                    prefix.extend_from_slice(&buffer[..size.min(prefix_bytes - prefix.len())]);
+                if prefix.len() < inspect_bytes {
+                    prefix.extend_from_slice(&buffer[..size.min(inspect_bytes - prefix.len())]);
                 }
                 if expected.fnv1a64.is_some() {
                     for byte in &buffer[..size] {
@@ -1446,7 +1961,9 @@ pub(crate) fn verify_archive_prefixes(
                 count == expected.bytes && format!("{:x}", sha.finalize()) == expected.sha256,
                 "archive payload SHA256 mismatch"
             );
+            validate_intensity_values(expected, &prefix)?;
             if prefix_bytes > 0 {
+                prefix.truncate(prefix_bytes);
                 prefixes.insert(name, prefix);
             }
             if let Some(expected_fnv) = &expected.fnv1a64 {
@@ -1482,7 +1999,7 @@ pub(crate) fn verify_archive_prefixes(
     Ok((
         json!({"valid":true,"sha256":file_sha256(path)?,"bytes":metadata.len(),
         "target_ms":info.target_ms,"capture_status":info.capture_status,
-        "captured_streams":info.payloads.len(),"requested_streams":info.inventory.len(),
+        "captured_streams":info.captured_streams,"requested_streams":info.inventory.len(),
         "raw_payload_bytes":info.raw_bytes,"manifest":manifest,"manifest_sha256":manifest_sha}),
         prefixes,
     ))
@@ -1534,7 +2051,14 @@ pub fn export_archive(path: &Path, out_dir: &Path) -> Result<PathBuf> {
             let name = String::from_utf8(entry.path_bytes().into_owned())?;
             let relative = checked_relative(&name)?;
             if name != "manifest.json" {
-                payload_path(&name)?;
+                let (directory, _) = name
+                    .split_once('/')
+                    .context("export payload has no directory")?;
+                ensure!(
+                    matches!(directory, POSITION_PAYLOAD_DIR | INTENSITY_PREFIX_DIR),
+                    "unsupported export directory"
+                );
+                payload_path(&name, directory)?;
             }
             let parent = relative.parent().unwrap_or_else(|| Path::new(""));
             let directory = ensure_directories(&staging, parent)?;
@@ -1641,6 +2165,210 @@ mod tests {
 
     fn cursors(target: u64) -> BTreeMap<String, String> {
         BTreeMap::from([("redis://board/|position".into(), format!("{target}-0"))])
+    }
+
+    fn paired_event(target: u64) -> (Value, Vec<Payload>) {
+        let (mut manifest, payloads) = event(target, 43);
+        assert!(early_intensity_evidence(&manifest).unwrap().is_none());
+        let start = target - 1001;
+        let end = target + 1001;
+        let endpoints = [start, end].map(|ms| json!({"id":format!("{ms}-1"), "ms":ms, "value":0}));
+        let board_mode = json!({"qualified":true, "reason":"zero", "samples":endpoints});
+        let mut modes = BTreeMap::new();
+        let mut masks = BTreeMap::new();
+        let mut partners = Vec::new();
+        for row in manifest["stream_inventory"].as_array_mut().unwrap() {
+            row["source_endpoint"] = json!(format!(
+                "redis://{}:6379/0",
+                row["bpm_ip"].as_str().unwrap()
+            ));
+        }
+        for row in manifest["streams"].as_array_mut().unwrap() {
+            let id = row["source_id"].as_str().unwrap().to_owned();
+            row["source_endpoint"] = json!(format!(
+                "redis://{}:6379/0",
+                row["bpm_ip"].as_str().unwrap()
+            ));
+            let stream_id = row["stream_id"].as_str().unwrap();
+            let intensity = vec![if id == "HP102" { 200.0f32 } else { 250.0 }; 512];
+            let raw = intensity
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>();
+            partners.push(json!({"source_id": id, "stream_key":format!("{{BPM}}:{id}:INTENSITY_RAW_R"),
+                "position_stream_id":stream_id, "stream_id":stream_id, "source_endpoint":row["source_endpoint"],
+                "digitizer":row["digitizer"], "checksum_sha256":hex_digest(&raw), "beam_threshold":200.0,
+                "paired_by_exact_id":true, "qualified_for_gate":true, "sample_count":512, "payload_bytes":2048,
+                "qualified_prefix_samples":512}));
+            masks.insert(
+                id,
+                SourceIntensitySupport::from_raw(stream_id, stream_id, 200.0, &intensity).unwrap(),
+            );
+            modes.insert(
+                row["digitizer"].as_str().unwrap().to_owned(),
+                board_mode.clone(),
+            );
+        }
+        manifest["mode_evidence"] = json!({"qualified":true, "mode_guard_ms":1000, "mode_max_gap_ms":2500,
+            "turn_period_us":1.69, "interval_start_ms":start, "interval_end_ms":end,
+            "digitizer_stream_key":MODE_KEY, "global_source":{"endpoint":"redis://global:6379/0", "stream_key":"mode"},
+            "global":{"qualified":true, "reason":"zero", "samples":[endpoints[0]]}, "digitizers":modes});
+        manifest["source_provenance"] = json!(partners);
+        manifest["early_intensity_evidence"] =
+            json!({"version":EARLY_INTENSITY_VERSION,"sources":masks});
+        (manifest, payloads)
+    }
+
+    #[test]
+    fn early_evidence_requires_complete_acquisition_provenance_and_consistent_witnesses() {
+        let target = 1_794_594_000_000;
+        let (mut manifest, _) = paired_event(target);
+        manifest_info(&manifest).unwrap();
+        let proof = early_intensity_evidence(&manifest).unwrap().unwrap();
+        let id = format!("{target}-0");
+        assert_eq!(
+            proof
+                .source("HP102", &id, 200.0)
+                .unwrap()
+                .window_supported(0, 128),
+            Some(false)
+        );
+        assert_eq!(
+            proof
+                .source("HP101", &id, 200.0)
+                .unwrap()
+                .turn_supported(512),
+            None
+        );
+        for (pointer, invalid) in [
+            ("/early_intensity_evidence/version", json!("unknown")),
+            (
+                "/early_intensity_evidence/sources/HP101/above_threshold_hex",
+                json!("00".repeat(64)),
+            ),
+            (
+                "/early_intensity_evidence/sources/HP101/stream_id",
+                json!(format!("{target}-1")),
+            ),
+            (
+                "/early_intensity_evidence/sources/HP101/turn_count",
+                json!(511),
+            ),
+            (
+                "/source_provenance/0/stream_key",
+                json!("{BPM}:HP103:INTENSITY_RAW_R"),
+            ),
+            (
+                "/source_provenance/0/stream_id",
+                json!(format!("{target}-1")),
+            ),
+            ("/source_provenance/0/qualified_for_gate", json!(false)),
+            ("/source_provenance/0/paired_by_exact_id", json!(false)),
+            ("/source_provenance/0/beam_threshold", json!(199.0)),
+            ("/source_provenance/0/checksum_sha256", json!("garbled")),
+            ("/source_provenance/0/sample_count", json!(513)),
+            ("/source_provenance/0/source_id", json!("HP102")),
+            (
+                "/source_provenance/0/source_endpoint",
+                json!("redis://other:6379/0"),
+            ),
+            (
+                "/stream_inventory/0/source_endpoint",
+                json!("redis://other:6379/0"),
+            ),
+            ("/mode_evidence/interval_end_ms", json!(target)),
+            ("/mode_evidence/mode_max_gap_ms", json!(2501)),
+            ("/mode_evidence/global/samples/0/value", json!(1)),
+            (
+                "/mode_evidence/digitizers/digit10/samples/1/value",
+                json!(1),
+            ),
+        ] {
+            let mut changed = manifest.clone();
+            *changed.pointer_mut(pointer).unwrap() = invalid;
+            assert!(manifest_info(&changed).is_err(), "accepted {pointer}");
+        }
+        manifest["early_intensity_evidence"]["sources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("HP102");
+        assert!(manifest_info(&manifest).is_err());
+    }
+
+    #[test]
+    fn verified_numeric_members_are_returned_and_bound_to_the_acquisition() {
+        let fixture = Fixture::new();
+        let target = 1_794_594_000_000;
+        let (mut manifest, mut payloads) = paired_event(target);
+        let mut prefixes = Vec::new();
+        let sources = rows_by_source_id(&manifest, "source_provenance").unwrap();
+        for position in manifest["stream_inventory"].as_array().unwrap() {
+            let id = position["source_id"].as_str().unwrap();
+            let Some(partner) = sources.get(id) else {
+                prefixes.push(json!({"source_id":id,"status":"missing","reason":"position_not_in_event_bucket"}));
+                continue;
+            };
+            let value = if id == "HP102" { 200.0f32 } else { 250.0 };
+            let bytes = value.to_le_bytes().repeat(512);
+            let path = format!("{INTENSITY_PREFIX_DIR}/{id}.bin");
+            prefixes.push(json!({"source_id":id,"status":"short","reason":"fewer_than_requested_samples",
+                "position_stream_id":partner["stream_id"],"intensity_stream_id":partner["stream_id"],
+                "stream_key":partner["stream_key"],"beam_threshold":200.0,"sample_start":0,
+                "sample_end_exclusive":512,"sample_count":512,"payload_bytes":bytes.len(),"payload_file":path,
+                "checksum_sha256":hex_digest(&bytes),"source_checksum_sha256":partner["checksum_sha256"]}));
+            payloads.push(Payload { path, bytes });
+        }
+        manifest["schema_version"] = json!(2);
+        manifest["intensity_prefix_turns"] = json!(1000);
+        manifest["intensity_prefixes"] = json!(prefixes);
+
+        let mut catalog = Catalog::open(&fixture.state()).unwrap();
+        let next = cursors(target);
+        let record = catalog
+            .store_event(&fixture.spool(), target, &manifest, &payloads, &next)
+            .unwrap();
+        let path = fixture.spool().join(record.relative_path);
+        let (proof, prefixes) = verify_archive_prefixes(&path, 1000).unwrap();
+        assert_eq!(proof["captured_streams"], 43);
+        assert_eq!(prefixes.len(), 86);
+        assert_eq!(
+            prefixes["intensity_prefixes/HP102.bin"],
+            200.0f32.to_le_bytes().repeat(512)
+        );
+        let exported = export_archive(&path, &fixture.0.join("export")).unwrap();
+        assert_eq!(
+            fs::read(exported.join("intensity_prefixes/HP102.bin")).unwrap(),
+            prefixes["intensity_prefixes/HP102.bin"]
+        );
+
+        for (pointer, value) in [
+            (
+                "/intensity_prefixes/1/intensity_stream_id",
+                json!(format!("{target}-1")),
+            ),
+            (
+                "/intensity_prefixes/1/source_checksum_sha256",
+                json!("0".repeat(64)),
+            ),
+            ("/intensity_prefixes/1/sample_count", json!(511)),
+            ("/mode_evidence/global/samples/0/value", json!(1)),
+        ] {
+            let mut changed = manifest.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(manifest_info(&changed).is_err(), "accepted {pointer}");
+        }
+        let payload = payloads
+            .iter_mut()
+            .find(|p| p.path == "intensity_prefixes/HP102.bin")
+            .unwrap();
+        payload.bytes[..4].copy_from_slice(&201.0f32.to_le_bytes());
+        let digest = json!(hex_digest(&payload.bytes));
+        manifest["intensity_prefixes"][1]["checksum_sha256"] = digest.clone();
+        manifest["intensity_prefixes"][1]["source_checksum_sha256"] = digest.clone();
+        manifest["source_provenance"][1]["checksum_sha256"] = digest;
+        let tampered = fixture.0.join("tampered.tar.zst");
+        write_archive(&tampered, &manifest, &payloads, target).unwrap();
+        assert!(verify_archive(&tampered).is_err());
     }
 
     #[test]

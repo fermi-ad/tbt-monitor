@@ -20,6 +20,16 @@ Ghostty. The IOC applies its existing permissions to all setting changes.
   matches. **V min** (**Shift+V**) sets a personal cutoff from 1 to 37 accepted
   fits. **Ctrl+S** saves it with your display defaults in the IOC-connected
   viewer. The buttons count matches in the displayed history.
+- In the same view, select **Archived fits** (**a**) to start at the newest
+  **Beam verified** fit meeting your vertical cutoff. Choose **Position only**
+  or press **i** to see exploratory fits for the same archive using position
+  waveforms, with beam status unverified. **g** and **v** find the next older
+  archive matching their respective filters in the active mode. The selected
+  archive shows its H and V fit counts and recorded reasons. In **Beam
+  verified**, **Refit** (**r**) takes a private beam threshold in raw counts
+  when retained numeric intensity is available, and **Indexed** (**o**)
+  restores the reference fit. **Live** or **End** returns to your previous
+  rolling selection. The IOC history service supplies the archived fits.
 - **Overview** retains the orbit source and event selectors, ghosts and
   depth, references, and delta plots. Scroll over a plot to zoom, drag to
   pan, and click the BPM or axis to inspect or edit the display range.

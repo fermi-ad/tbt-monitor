@@ -1,0 +1,74 @@
+name: deliveryring-archived-tune-index
+
+services:
+  index:
+    container_name: deliveryring-archived-tune-index
+    image: ${TUNE_PROCESSOR_IMAGE:?pin the tested processor image by digest}
+    platform: linux/amd64
+    network_mode: host
+    user: "1000:1000"
+    group_add: ["10001"]
+    command:
+      - archived-sync
+      - --index
+      - /archived-tune/history.sqlite
+      - --checkpoint
+      - /archived-tune/sync.json
+      - --from-transferred-ms
+      - ${TUNE_ARCHIVED_FROM_TRANSFERRED_MS:?set the inclusive offload verification cutoff}
+      - --archive-state-dir
+      - /archive-state
+      - --archive-ssh-host
+      - ${TUNE_REPLAY_SSH_HOST:?set the existing archive reader host}
+      - --archive-identity-file
+      - /replay-ssh/id_ed25519
+      - --archive-known-hosts
+      - /replay-ssh/known_hosts
+      - --recent-state-dir
+      - /state
+      - --max-archives
+      - ${TUNE_ARCHIVED_SYNC_MAX_ARCHIVES:-4}
+      - --poll-seconds
+      - ${TUNE_ARCHIVED_SYNC_POLL_SECONDS:-30}
+    volumes:
+      - tune-state:/state:ro
+      - type: bind
+        source: ${TUNE_ARCHIVED_INDEX_DIR:?set the dedicated derived index directory}
+        target: /archived-tune
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_ARCHIVE_STATE_DIR:?set the existing catalog directory}
+        target: /archive-state
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_REPLAY_SSH_DIR:?set the existing archive reader credential directory}
+        target: /replay-ssh
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TUNE_INJECTION_OPTICS:?set the processor optics file}
+        target: /etc/tbt/injection-optics.csv
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    tmpfs:
+      - /tmp:size=550m,mode=1777
+    environment:
+      RAYON_NUM_THREADS: "1"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 64
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  tune-state:
+    external: true
+    name: ${TUNE_STATE_VOLUME:?set the existing processor state volume name}

@@ -10,9 +10,13 @@ use super::{
 };
 
 mod store;
-pub use store::{contains_shot, read, update_trajectory, upsert_shot, upsert_shot_with_early};
+pub(super) use store::recorded_early;
+pub use store::{
+    contains_shot, read, read_saved, update_trajectory, upsert_shot, upsert_shot_with_early,
+};
 
 pub const CAPACITY: usize = 200;
+pub const DATABASE_FILE: &str = "recent-injections/history.sqlite";
 const FIRST: usize = 2;
 const LEGACY_LAST_TURN: usize = 465;
 pub const MAX_ORBIT_TURN: usize = EARLY_TUNE_MAX_TURN;

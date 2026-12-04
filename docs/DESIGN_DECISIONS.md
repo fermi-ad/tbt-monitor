@@ -939,6 +939,36 @@ Tradeoffs:
 - Publication-status statements remain human-maintained; artifact validation
   verifies files and visible metadata.
 
+## DD-028 — Index early tune from receipt-verified Delivery Ring archives
+
+- Preserve the first 1,000 stored turns of exact paired raw intensity as
+  separate members of the verified continuous archive. Full position remains
+  the input for tune. Numeric intensity lets the fitter reapply the beam
+  threshold. Threshold masks remain useful at their recorded threshold and
+  the original common gate has support only inside its recorded bounds.
+- At 120 BPMs the numeric increment is at most 480 kB before compression
+  and archive overhead. Keep the admission search independent of the retained
+  prefix and roll out compatible readers before enabling numeric writes.
+- A separate, rebuildable SQLite index holds compact fit trajectories and
+  provenance. The IOC serves lists and selected results from this index.
+  Keep waveform reads and private threshold refits in the archive replay
+  worker. A private refit has its own result and does not replace the indexed
+  reference.
+- Use one reference trajectory per receipt. Prefer a matched original
+  recorded trajectory, followed by the best verified intensity evidence
+  available for reconstruction. Record its fit method, evidence source, and
+  analysis profile alongside the immutable archive and manifest hashes.
+- A dual-plane flag requires all 37 scheduled fits in each plane. The
+  default vertical search cutoff is 31 accepted fits and is a personal
+  display setting. Keep quality rejections distinct from missing coverage.
+- Attach the exploratory position-only fit to its verified capture ID.
+  This fit evaluates position quality across the full grid using the same
+  optics and numerical cuts. In Archived fits, the selected mode governs
+  both the displayed trajectory and the accepted counts used for navigation.
+
+See the [archive runbook](CONTINUOUS_ARCHIVE.md) and
+[history interface](TUNE_HISTORY.md) for compatibility and rollout.
+
 ## Decision Update Rule
 
 When changing one of these decisions, update:

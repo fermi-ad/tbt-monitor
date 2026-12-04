@@ -6,20 +6,49 @@ source cursors after a restart, and saves both complete events and explicitly
 labeled partial events. It never writes to the acquisition Redis services or
 changes digitizer settings.
 
-Each accepted event keeps the original position buffers. Raw intensity is read
-temporarily to qualify beam presence and is not included in the archive. The
-manifest retains the gate version, supporting channels and turn window,
-thresholds, matched intensity stream IDs and hashes, test-mode provenance, and
-missing-source reasons. Those records explain the decision; they cannot
-reconstruct discarded intensity arrays.
+Each accepted event keeps the original position buffers. The collector reads
+raw intensity to qualify beam presence. The manifest retains the gate version,
+supporting channels and turn window, thresholds, matched intensity stream IDs
+and hashes, test-mode provenance, and missing-source reasons.
+
+The `intensity_prefix_turns` policy defaults to `0`. Set it to `1000` to write
+schema 2 with separate `intensity_prefixes/*.bin` members. For a verified
+pair the member contains the original little-endian float32 bytes for up
+to 1,000 samples. The descriptor binds it to its position and intensity Redis
+IDs, capture-time threshold, original intensity SHA-256 and retained member
+SHA-256. Zero-based, end-exclusive bounds in the manifest correspond to
+one-based stored turns in the viewer. The inventory labels short, missing, and
+invalid evidence. Both archive formats can carry the compact threshold mask.
 
 ## Beam and quality decisions
 
 The initial gate requires a fixed H/V pair on each of three digitizers in three
 different houses. Their raw intensity must jointly exceed each source's
 threshold on at least 487 turns in a common 512-turn window. The producer's
-strict `>` comparison is used. Only the qualified prefix, initially the first
-`min(actual_length, 50000)` turns, may establish beam presence.
+strict `>` comparison is used. The admission search covers the qualified
+prefix, initially the first `min(actual_length, 50000)` turns.
+
+The optional manifest field `early_intensity_evidence` has its own version,
+`raw-intensity-threshold-mask-v1`. Each source record identifies the exact
+position and intensity Redis ID, the capture-time threshold and the number of
+measured turns. Its `above_threshold_hex` encodes one bit per sample in
+lowercase hexadecimal. Bit 0 of byte 0 is stored turn 1. Unused high bits of
+the last byte are zero. An optional `nonfinite_hex` mask marks unavailable
+samples when the admission search ends before the early-turn range.
+
+The verified manifest binds each mask to the original intensity SHA256.
+Replay checks the captured position, intensity key, endpoint, exact Redis ID,
+length, threshold and recorded mode histories. Orbit requires a finite
+position and an above-threshold bit for the selected BPM and turn.
+A tune window requires a fully measured finite
+intensity interval with at least 95% of its samples strictly above the BPM's
+threshold, in addition to the usual position, optics and fit-quality checks.
+The fixed 512-turn admission decision and the early-turn masks can describe
+different parts of the same acquisition. For archives predating the masks,
+the original admission record supplies only its one 512-turn interval.
+To reconstruct per-BPM masks for an older archive, replay requires original
+intensity samples matching the archived source, Redis ID, sample count and
+digest.
 
 The checked-in `config/archive-policy.json` starts with
 `retention_enabled: false`: it makes durable decisions without retaining raw
@@ -185,8 +214,9 @@ tbt-collector export --archive /path/to/spill_<target_ms>.tar.zst \
   --out-dir /path/to/study-input
 ```
 
-The exported bundle uses the existing captured-spill manifest and raw `.bin`
-payload format for offline study tools. If an archive has already moved to
+The exported bundle uses the captured-spill manifest and raw `.bin`
+payload format. Its `streams` inventory describes position. Schema 2 keeps
+numeric intensity in its separate prefix inventory and directory. If an archive has already moved to
 Spark, use its catalog `remote_path` or verification receipt to select and
 transfer that single packaged archive to the analysis host. Preserve its
 recorded checksum and source acquisition time.
@@ -197,6 +227,31 @@ At 30,000 samples on all 120 streams, position payloads are approximately
 14.4 MB per event: 83 GB/day at 15-second cadence or 249 GB/day at five-second
 cadence before compression, when every event qualifies. Actual storage grows
 only for accepted beam events. Noise-like float32 traces compress only modestly.
+The numeric prefixes add at most 480,000 raw bytes per accepted event.
+At maximum coverage their 120 members take 552,960 bytes with tar headers
+and padding, plus the manifest change, before compression.
+
+## Enabling numeric intensity
+
+Qualify both formats in an isolated root. At the observed acquisition cadence,
+compare collector peak RSS and commit times, compressed size, pending spool
+bytes and age, and receiver verify time. Confirm that catch-up and offload
+keep pace, with no new cursor gaps or reserve alarms.
+
+After rollout approval, install schema-2 readers on Spark and in the local
+offload/replay paths first. Bring up the compatible collector with
+`intensity_prefix_turns: 0`, then enable `1000` on the collector only. Check
+the first verified receipt from Spark, including actual position byte counts
+and the prefix inventory, before widening the pilot.
+
+Use a collector-only copy of the policy when other services still mount the
+shared beam policy. Add the intensity retention setting to that copy and point
+only the collector at it. Match the remaining values to the shared policy.
+
+To roll back numeric writes, return the collector's setting to `0` on the
+compatible version. Keep the compatible readers for existing schema-2
+spool files and archives. Carry forward the catalog, durable cursors,
+and receipts.
 
 The collector reserves the greater of 20 GiB or 10% of its filesystem; the
 Spark receiver reserves the greater of 100 GiB or 10%. Local spool files are
